@@ -35,6 +35,7 @@ flowchart LR
 
 | 插件 ID | 目录 | 网关挂载 | 技术栈 | 功能简介 |
 | :--- | :--- | :--- | :--- | :--- |
+| **`svc-pay`** | [`incubating/svc-pay`](incubating/svc-pay) | `/api/pay` | Go + Inertia Vue + `pf-ui` | 多渠道收付退查插件：统一封装 Stripe、PayPal、微信支付 v3、支付宝、易支付与零配置沙箱收银台，支持收款、原路退款、打款转账、主动查单与 OpenAPI 接入 |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | GitHub 仓库提交定时轮询、提交规范检查、Issue 修复周期关联与 AI 中文研发日报/周报 |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | 安防视频监控插件：ONVIF/RTSP 摄像机发现与接入、FFmpeg 录像切片、HLS 实时流、告警与 S3 归档 |
 
@@ -63,13 +64,14 @@ cd work/platfarm
 # 1. 在底座 .env 中追加孵化目录（Linux/macOS 用 : 分隔，Windows 用 ; 分隔）
 # PF_SERVICES_DIR=services:../demos/incubating
 
-# 2. 为需要的孵化插件创建独立数据库（首次一次）
+# 2. 为需要的孵化插件创建独立数据库（首次一次，也可直接用 ./tools/pctl/pctl install ../demos/incubating/svc-pay 一键热插拔）
+docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_pay OWNER platfarm;"
 docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_gitpulse OWNER platfarm;"
 docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_vision OWNER platfarm;"
 
 # 3. 同步路由与编排并热加载网关
 ./tools/pctl/pctl sync
-docker compose up -d --build svc-gitpulse
+docker compose up -d --build svc-pay svc-gitpulse
 ./tools/pctl/pctl check --e2e
 ```
 
@@ -79,6 +81,7 @@ docker compose up -d --build svc-gitpulse
 
 ```text
 incubating/
+  svc-pay/               多渠道通用收付退查插件（Stripe / PayPal / 微信 / 支付宝 / 易支付 / 沙箱）
   svc-gitpulse/          研发效能与提交分析插件（孵化中）
   svc-vision/            ONVIF/RTSP 视频监控插件（孵化中）
 graduated/

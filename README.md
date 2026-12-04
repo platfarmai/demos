@@ -35,6 +35,7 @@ Vertical applications currently hosted in this monorepo during active incubation
 
 | Plugin ID | Path | Mount | Stack | Summary |
 | :--- | :--- | :--- | :--- | :--- |
+| **`svc-pay`** | [`incubating/svc-pay`](incubating/svc-pay) | `/api/pay` | Go + Inertia Vue + `pf-ui` | Multi-channel payment primitives plugin: unified Collect, Refund, Transfer/Payout, and Query across Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and hosted Sandbox checkout |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | Git commit polling, commit convention checks, issue lead-time correlation, and AI engineering digests |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | Video surveillance plugin: ONVIF/RTSP camera management, FFmpeg recording segments, HLS live streams, alerts & S3 archival |
 
@@ -60,11 +61,12 @@ cd /path/to/platfarm
 #    (use ':' on Linux/macOS, ';' on Windows)
 # PF_SERVICES_DIR=services:../demos/incubating
 
-# 2. Create isolated databases for the incubating services you want to run
+# 2. Create isolated databases (or simply run: ./tools/pctl/pctl install ../demos/incubating/svc-pay)
+docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_pay OWNER platfarm;"
 docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_gitpulse OWNER platfarm;"
 
 # 3. Sync manifests and start the target plugin
 ./tools/pctl/pctl sync
-docker compose up -d --build svc-gitpulse
+docker compose up -d --build svc-pay svc-gitpulse
 ./tools/pctl/pctl check --e2e
 ```

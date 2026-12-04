@@ -1,0 +1,75 @@
+# svc-pay — 多渠道通用收付退查插件（剥离服务商进件/分账包袱，专注核心收款、打款、原路退款与主动查单）。
+# 内置 6 大渠道驱动：Stripe、PayPal、微信支付 v3 直连、支付宝直连、彩虹易支付通用协议、Sandbox 零配置模拟收银。
+# 安装方式：
+#   1. 本地目录安装：pctl install ../demos/incubating/svc-pay
+#   2. 跨目录挂载：在 .env 配置 PF_SERVICES_DIR=services:../demos/incubating 后执行 pctl sync
+#   3. OCI 镜像直装：pctl install ghcr.io/platfarmai/svc-pay:0.1.0（镜像内嵌 /.platfarm/plugin.yaml）
+manifest: v1
+id: svc-pay
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/pay
+  strip_path: false
+  public_routes:
+    - POST /notify/*     # 微信 / 支付宝 / Stripe / PayPal / 易支付异步回调（内部强制验签）
+    - GET /checkout/*    # 托管收银台与 Sandbox 模拟收银页
+    - POST /checkout/*   # Sandbox 模拟点击支付完成/取消
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin,    desc: 配置收付渠道密钥、发起转账打款与原路退款 }
+    - { name: operator, desc: 查看订单流水、主动向上游查单同步与常规退款 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: pay.order.write,    desc: 创建或关闭收款订单 }
+    - { name: pay.order.read,     desc: 查询收款单、退款单、转账单与汇总 }
+    - { name: pay.refund.write,   desc: 发起原路全额或部分退款 }
+    - { name: pay.transfer.write, desc: 发起商家转账/单笔打款 }
+
+open_api:
+  - { route: "POST /api/pay/v1/orders",        scope: pay.order.write }
+  - { route: "GET /api/pay/v1/orders/*",       scope: pay.order.read }
+  - { route: "POST /api/pay/v1/orders/*/close", scope: pay.order.write }
+  - { route: "POST /api/pay/v1/orders/*/sync", scope: pay.order.read }
+  - { route: "POST /api/pay/v1/refunds",       scope: pay.refund.write }
+  - { route: "GET /api/pay/v1/refunds/*",      scope: pay.order.read }
+  - { route: "POST /api/pay/v1/transfers",     scope: pay.transfer.write }
+  - { route: "GET /api/pay/v1/transfers/*",    scope: pay.order.read }
+  - { route: "GET /api/pay/v1/summary",        scope: pay.order.read }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "收付中心"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional  # 海外渠道 Stripe / PayPal 自动复用平台出网代理，国内微信/支付宝自动直连
+  env:
+    - PAY_DATABASE_URL
+    - PAY_SECRET_KEY
+    - PAY_PUBLIC_BASE
+    - PAY_SANDBOX
+
+data:
+  database: pf_svc_pay
+
+test:
+  command: /contract-test
