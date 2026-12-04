@@ -1,0 +1,62 @@
+# svc-crypto — 双向接口加密通信、防重放与零侵入全密文网关隧道插件
+# 支持：
+#   1. ECDH P-256 + HKDF-SHA256 + AES-256-GCM 动态会话协商（100% 原生兼容浏览器 window.crypto.subtle）；
+#   2. PSK 预共享通道密钥（适用于 App / 小程序 / 服务端极速单次往返）；
+#   3. POST /api/crypto/tunnel 全密文代理隧道：隐藏真实业务路径、参数与响应，目标微服务零改代码；
+#   4. 集群级时间戳 + Nonce 原子防重放与平滑密钥轮换（active -> retiring -> revoked）。
+manifest: v1
+id: svc-crypto
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/crypto
+  strip_path: false
+  public_routes:
+    - GET /public/*
+    - POST /public/*
+    - POST /tunnel
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理非对称密钥轮换、加密接入通道与允许转发路径策略 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: crypto.tunnel, desc: 通过加密隧道调用受保护 API }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "接口加密"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - CRYPTO_DATABASE_URL
+    - DATABASE_URL
+    - CRYPTO_SECRET_KEY
+    - GATEWAY_URL
+
+data:
+  database: pf_svc_crypto
+
+test:
+  command: /contract-test

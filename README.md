@@ -36,6 +36,7 @@ Vertical applications currently hosted in this monorepo during active incubation
 | Plugin ID | Path | Mount | Stack | Summary |
 | :--- | :--- | :--- | :--- | :--- |
 | **`svc-pay`** | [`incubating/svc-pay`](incubating/svc-pay) | `/api/pay` | Go + Inertia Vue + `pf-ui` | Multi-channel payment primitives plugin: unified Collect, Refund, Transfer/Payout, and Query across Stripe, PayPal, WeChat Pay v3, Alipay, EPay, and hosted Sandbox checkout |
+| **`svc-crypto`** | [`incubating/svc-crypto`](incubating/svc-crypto) | `/api/crypto` | Go + WebCrypto + `pf-ui` | Bi-directional API encryption & anti-replay tunnel: ECDH P-256 / PSK + AES-256-GCM full-ciphertext gateway proxy (zero target code changes) & zero-downtime key rotation |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | Git commit polling, commit convention checks, issue lead-time correlation, and AI engineering digests |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | Video surveillance plugin: ONVIF/RTSP camera management, FFmpeg recording segments, HLS live streams, alerts & S3 archival |
 

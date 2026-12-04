@@ -36,6 +36,7 @@ flowchart LR
 | 插件 ID | 目录 | 网关挂载 | 技术栈 | 功能简介 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`svc-pay`** | [`incubating/svc-pay`](incubating/svc-pay) | `/api/pay` | Go + Inertia Vue + `pf-ui` | 多渠道收付退查插件：统一封装 Stripe、PayPal、微信支付 v3、支付宝、易支付与零配置沙箱收银台，支持收款、原路退款、打款转账、主动查单与 OpenAPI 接入 |
+| **`svc-crypto`** | [`incubating/svc-crypto`](incubating/svc-crypto) | `/api/crypto` | Go + WebCrypto + `pf-ui` | 双向接口加密通信与防重放隧道插件：ECDH P-256 / PSK 动态协商、全密文网关代理（隐藏真实 URL 与参数，目标服务零改代码）与平滑密钥轮换 |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | GitHub 仓库提交定时轮询、提交规范检查、Issue 修复周期关联与 AI 中文研发日报/周报 |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | 安防视频监控插件：ONVIF/RTSP 摄像机发现与接入、FFmpeg 录像切片、HLS 实时流、告警与 S3 归档 |
 
@@ -77,6 +78,7 @@ docker compose up -d --build svc-pay svc-gitpulse
 ```text
 incubating/
   svc-pay/               多渠道通用收付退查插件（Stripe / PayPal / 微信 / 支付宝 / 易支付 / 沙箱）
+  svc-crypto/            双向接口加密通信与防重放全密文隧道插件（ECDH P-256 + AES-256-GCM）
   svc-gitpulse/          研发效能与提交分析插件（孵化中）
   svc-vision/            ONVIF/RTSP 视频监控插件（孵化中）
 graduated/
