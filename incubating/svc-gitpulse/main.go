@@ -108,7 +108,10 @@ func main() {
 
 	dbURL := os.Getenv("GITPULSE_DATABASE_URL")
 	if dbURL == "" {
-		log.Fatal("GITPULSE_DATABASE_URL 未配置")
+		dbURL = os.Getenv("DATABASE_URL")
+	}
+	if dbURL == "" {
+		log.Fatal("GITPULSE_DATABASE_URL / DATABASE_URL 未配置")
 	}
 	var err error
 	ormDB, err = initORM(ctx, dbURL)

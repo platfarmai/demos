@@ -31,5 +31,6 @@ RUN if [ "$CN_MIRROR" = "1" ]; then \
 WORKDIR /app
 COPY --from=build /out/server /server
 COPY --from=build /out/contract-test /contract-test
+COPY service.yaml /.platfarm/plugin.yaml
 EXPOSE 8080
 ENTRYPOINT ["/server"]

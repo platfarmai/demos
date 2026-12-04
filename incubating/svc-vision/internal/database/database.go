@@ -20,7 +20,10 @@ var DB *gorm.DB
 func Init(cfg *config.Config) error {
 	dsn := os.Getenv("VISION_DATABASE_URL")
 	if dsn == "" {
-		return fmt.Errorf("VISION_DATABASE_URL is required")
+		dsn = os.Getenv("DATABASE_URL")
+	}
+	if dsn == "" {
+		return fmt.Errorf("VISION_DATABASE_URL or DATABASE_URL is required")
 	}
 
 	var err error

@@ -21,8 +21,9 @@ RUN if [ "$CN_MIRROR" = "1" ]; then export GOPROXY="https://goproxy.cn|https://p
     && CGO_ENABLED=0 go build -o /out/contract-test ./tests/contract
 
 FROM alpine:3.20
-RUN apk add --no-cache wget
+RUN apk add --no-cache ca-certificates wget
 COPY --from=build /out/server /server
 COPY --from=build /out/contract-test /contract-test
+COPY service.yaml /.platfarm/plugin.yaml
 EXPOSE 8080
 ENTRYPOINT ["/server"]
