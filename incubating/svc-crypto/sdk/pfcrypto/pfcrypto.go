@@ -5,19 +5,26 @@ package pfcrypto
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -152,15 +159,34 @@ func decodeB64Any(s string) ([]byte, error) {
 }
 
 // Config configures the Gin bi-directional encryption middleware.
+//
+// Architectural default ("North-South Encrypted × East-West Plaintext"):
+//   - Public/external client traffic arriving through Kong (:18000) is decrypted/encrypted on demand
+//     (X-PF-Encrypted: 1 / Accept-PF-Encrypted: 1) or enforced via RequireExternalEncryption.
+//   - Internal microservice-to-microservice calls inside core-net (no X-Forwarded-* headers + private/loopback peer,
+//     or carrying an RS256-verified pf-auth JWT with tokenType="service") automatically bypass forced encryption
+//     and response buffering with zero CPU or memory overhead unless DisableInternalBypass is set.
 type Config struct {
-	// Secret is the shared master secret (derived via SHA-256/HKDF into 32-byte AES-GCM key).
+	// Secret is the shared master secret (derived via SHA-256 into 32-byte AES-GCM key).
 	Secret string
 	// KID identifies the key in response envelopes (default: "psk-v1").
 	KID string
 	// MaxSkewSeconds enforces anti-replay timestamp freshness when > 0 (default: 300s).
 	MaxSkewSeconds int64
-	// AlwaysEncryptResponse encrypts all 2xx JSON responses even without Accept-PF-Encrypted: 1.
+	// AlwaysEncryptResponse encrypts 2xx JSON responses for external callers even without Accept-PF-Encrypted: 1.
+	// Internal East-West calls still stay plaintext unless DisableInternalBypass is true or Accept-PF-Encrypted: 1 is sent.
 	AlwaysEncryptResponse bool
+	// RequireExternalEncryption enforces X-PF-Encrypted: 1 (with timestamp + nonce anti-replay) on external
+	// mutating/body requests and encrypts external JSON responses, while letting internal East-West calls
+	// pass through in plaintext at native speed.
+	RequireExternalEncryption bool
+	// DisableInternalBypass forces AlwaysEncryptResponse / RequireExternalEncryption onto internal East-West calls too.
+	DisableInternalBypass bool
+	// ExemptPaths lists exact paths or path prefixes (in addition to /healthz, /readyz, /metrics) that stay plaintext.
+	ExemptPaths []string
+	// ServiceTokenPublicKey optionally provides the RS256 public key to verify internal tokenType="service" JWTs.
+	// When nil, Middleware lazily attempts to load JWT_PUBLIC_KEY_FILE (or /pf/jwt.pub).
+	ServiceTokenPublicKey *rsa.PublicKey
 }
 
 type bufferedWriter struct {
@@ -176,8 +202,142 @@ func (w *bufferedWriter) WriteString(s string) (int, error) {
 	return w.buf.WriteString(s)
 }
 
+func loadServiceRSAPublicKey(explicit *rsa.PublicKey) *rsa.PublicKey {
+	if explicit != nil {
+		return explicit
+	}
+	path := strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEY_FILE"))
+	if path == "" {
+		path = "/pf/jwt.pub"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil
+	}
+	if pubAny, err := x509.ParsePKIXPublicKey(block.Bytes); err == nil {
+		if pk, ok := pubAny.(*rsa.PublicKey); ok {
+			return pk
+		}
+	}
+	if pk, err := x509.ParsePKCS1PublicKey(block.Bytes); err == nil {
+		return pk
+	}
+	return nil
+}
+
+func isVerifiedServiceToken(authHeader string, pub *rsa.PublicKey, now int64) bool {
+	if pub == nil || !strings.HasPrefix(authHeader, "Bearer ") {
+		return false
+	}
+	tok := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	hdrJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if json.Unmarshal(hdrJSON, &hdr) != nil || hdr.Alg != "RS256" {
+		return false
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return false
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig) != nil {
+		return false
+	}
+	payJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Iss       string `json:"iss"`
+		TokenType string `json:"tokenType"`
+		Exp       int64  `json:"exp"`
+	}
+	if json.Unmarshal(payJSON, &claims) != nil {
+		return false
+	}
+	if claims.Iss != "pf-auth" || claims.TokenType != "service" {
+		return false
+	}
+	if claims.Exp > 0 && claims.Exp < now-5 {
+		return false
+	}
+	return true
+}
+
+func isDirectPrivatePeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	// Any proxy/gateway ingress header indicates North-South traffic entering through Kong / reverse proxy.
+	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP", "Forwarded"} {
+		if strings.TrimSpace(r.Header.Get(h)) != "" {
+			return false
+		}
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil || !addr.IsValid() {
+		return false
+	}
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
+// IsInternalEastWestRequest reports whether c originates from an internal microservice call:
+// either a direct private/loopback connection inside core-net without gateway X-Forwarded-* headers,
+// or a call authenticated by an RS256-verified pf-auth service JWT (tokenType="service").
+func IsInternalEastWestRequest(c *gin.Context, pub *rsa.PublicKey) bool {
+	if c == nil {
+		return false
+	}
+	if isDirectPrivatePeer(c.Request) {
+		return true
+	}
+	return isVerifiedServiceToken(c.GetHeader("Authorization"), pub, time.Now().Unix())
+}
+
+func isExemptPath(reqPath string, extra []string) bool {
+	switch reqPath {
+	case "/healthz", "/readyz", "/metrics":
+		return true
+	}
+	for _, p := range extra {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if reqPath == p {
+			return true
+		}
+		prefix := strings.TrimRight(p, "/") + "/"
+		if prefix != "/" && strings.HasPrefix(reqPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // Middleware transparently decrypts X-PF-Encrypted: 1 JSON requests (with timestamp + nonce replay guard)
-// and encrypts JSON responses when requested via Accept-PF-Encrypted: 1 or AlwaysEncryptResponse.
+// and encrypts JSON responses for external callers, while keeping internal East-West microservice calls
+// on a zero-overhead plaintext fast path by default.
 func Middleware(cfg Config) gin.HandlerFunc {
 	kid := strings.TrimSpace(cfg.KID)
 	if kid == "" {
@@ -189,6 +349,7 @@ func Middleware(cfg Config) gin.HandlerFunc {
 	}
 	keyHash := sha256.Sum256([]byte(cfg.Secret))
 	key32 := keyHash[:]
+	servicePub := loadServiceRSAPublicKey(cfg.ServiceTokenPublicKey)
 
 	var (
 		nonceMu sync.Mutex
@@ -217,7 +378,34 @@ func Middleware(cfg Config) gin.HandlerFunc {
 
 	return func(c *gin.Context) {
 		reqEncrypted := strings.TrimSpace(c.GetHeader(HeaderEncrypted)) == "1"
-		wantEncResp := cfg.AlwaysEncryptResponse || reqEncrypted || strings.TrimSpace(c.GetHeader(HeaderAcceptEncrypted)) == "1"
+		explicitAcceptEnc := strings.TrimSpace(c.GetHeader(HeaderAcceptEncrypted)) == "1"
+
+		if !reqEncrypted {
+			if isExemptPath(c.Request.URL.Path, cfg.ExemptPaths) {
+				c.Next()
+				return
+			}
+			isInternal := !cfg.DisableInternalBypass && IsInternalEastWestRequest(c, servicePub)
+			if isInternal && !explicitAcceptEnc {
+				// East-West internal plaintext fast path: zero buffering, zero AES-GCM CPU cost.
+				c.Set("pf_crypto_internal_bypass", true)
+				c.Next()
+				return
+			}
+			if !isInternal && cfg.RequireExternalEncryption {
+				m := c.Request.Method
+				hasBodyOrMutating := c.Request.ContentLength > 0 ||
+					m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete
+				if hasBodyOrMutating {
+					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+						"error": "external API requires encrypted envelope (X-PF-Encrypted: 1)",
+					})
+					return
+				}
+			}
+		}
+
+		wantEncResp := cfg.AlwaysEncryptResponse || cfg.RequireExternalEncryption || reqEncrypted || explicitAcceptEnc
 
 		if reqEncrypted && c.Request.Body != nil {
 			rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, 4<<20))

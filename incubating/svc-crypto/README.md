@@ -10,6 +10,7 @@
    - `svc-crypto` 在完成防重放与路径白名单核验后转发给网关内部目标路由（完整保留 Kong JWT 鉴权、RBAC 与限流），并将响应使用同一会话派生密钥加密回传。
 2. **模式二：Go 服务进程内直连中间件（`sdk/go/pfcrypto`）**
    - 对延迟极度敏感的 Go 服务可直接挂载 `r.Use(pfcrypto.Middleware(...))`，自动收发 `X-PF-Encrypted: 1` 双向密文信封。
+   - **南北向加密 × 东西向内网明文零损耗（默认内置）**：开启 `RequireExternalEncryption: true` 时，仅针对经过公网网关（携带 `X-Forwarded-*`）的外部客户端强制要求加密并加密响应；**容器内网直连（`core-net` 私网对端）或携带 RS256 验签 `tokenType="service"` 服务令牌的内部微服务调用自动走明文快路径**，零缓冲拷贝、零加解密 CPU 开销。
 
 ## 一键安装
 

@@ -636,15 +636,17 @@ export async function pfTunnelRequest(method, path, bodyObj, token = "") {
         <pre
           v-else
           class="p-3 rounded bg-slate-900 text-slate-100 text-[12.5px] overflow-x-auto"
-        >// Go 微服务进程内直接启用双向加解密中间件（无需额外一跳代理，自动防重放）：
+        >// Go 微服务进程内双向加解密中间件（南北向对外强制密文 × 东西向内网明文零损耗）：
 import "github.com/platfarmai/sdk/go/pfcrypto"
 
 r := gin.New()
 r.Use(pfcrypto.Middleware(pfcrypto.Config{
-    Secret:                os.Getenv("CHANNEL_PSK_SECRET"),
-    KID:                   "orders-v1",
-    MaxSkewSeconds:        300,
-    AlwaysEncryptResponse: false, // 客户端携带 X-PF-Encrypted: 1 时自动解密请求并加密响应
+    Secret:                    os.Getenv("CHANNEL_PSK_SECRET"),
+    KID:                       "orders-v1",
+    MaxSkewSeconds:            300,
+    RequireExternalEncryption: true,  // 公网外部调用（经网关 X-Forwarded-*）强制密文+防重放
+    AlwaysEncryptResponse:     true,  // 内网东西向直连或 service JWT 自动明文直通，零加解密损耗！
+    ExemptPaths:               []string{"/api/orders/console"},
 }))</pre>
       </div>
     </div>
