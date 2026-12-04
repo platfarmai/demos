@@ -1,0 +1,70 @@
+<div align="center">
+
+# PlatFarm Demos & Incubator
+
+**Official Plugin Incubator & Graduated Application Showcase for PlatFarm**  
+*Keep the core platform razor-thin · Incubate vertical apps rapidly here · Graduate mature apps into standalone repos & the Marketplace*
+
+[![CI](https://github.com/platfarmai/demos/actions/workflows/ci.yml/badge.svg)](https://github.com/platfarmai/demos/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Base-platfarmai%2Fplatfarm-00ADD8)](https://github.com/platfarmai/platfarm)
+[![Marketplace](https://img.shields.io/badge/Market-platfarmai%2Fmarket--index-6366F1)](https://github.com/platfarmai/market-index)
+
+**English** · [简体中文](README.zh-CN.md) · [Graduated Apps](graduated/README.md)
+
+</div>
+
+---
+
+## 1. Purpose: Three-Stage Plugin Lifecycle
+
+To keep [`platfarmai/platfarm`](https://github.com/platfarmai/platfarm) clean, stateless, and effortlessly horizontally scalable across multi-host clusters, vertical domain apps and experimental plugins never live in the core base. Instead, they follow a clear three-stage lifecycle:
+
+```mermaid
+flowchart LR
+    A["🧪 1. Incubating<br/>platfarmai/demos (incubating/*)<br/>Rapid prototyping & contract validation"] -->|"Production-ready"| B["📦 2. Graduated Repo<br/>e.g. platfarmai/platfarm-cms<br/>Standalone repo · Independent releases"]
+    B -->|"pctl publish / PR review"| C["🏪 3. Marketplace<br/>platfarmai/market-index<br/>Digest-pinned · Zero-downtime hot-plug"]
+```
+
+---
+
+## 2. Portfolio Overview
+
+### 2.1 🧪 Incubating Plugins (`incubating/`)
+
+Vertical applications currently hosted in this monorepo during active incubation:
+
+| Plugin ID | Path | Mount | Stack | Summary |
+| :--- | :--- | :--- | :--- | :--- |
+| **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | Git commit polling, commit convention checks, issue lead-time correlation, and AI engineering digests |
+| **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | Video surveillance plugin: ONVIF/RTSP camera management, FFmpeg recording segments, HLS live streams, alerts & S3 archival |
+
+### 2.2 🎓 Graduated Standalone Repositories (`graduated/`)
+
+Mature plugins that have graduated out of incubation into dedicated repositories (see [graduated/README.md](graduated/README.md) and [graduated/catalog.yaml](graduated/catalog.yaml)):
+
+| Plugin ID | Standalone Repository | Mount | Status | Summary |
+| :--- | :--- | :--- | :---: | :--- |
+| **`svc-cms`** | **[github.com/platfarmai/platfarm-cms](https://github.com/platfarmai/platfarm-cms)** | `/api/cms` | ✅ Graduated | Membership-based CMS demonstrating `roles.vocabulary` (`admin/editor/author`), editorial workflow, and embedded SSO admin UI |
+| **`svc-ads`** | **[github.com/platfarmai/platfarm-ads](https://github.com/platfarmai/platfarm-ads)** | `/api/ads` | ✅ Graduated | Multi-site ad slot management, origin telemetry ingestion, and campaign delivery plugin |
+
+---
+
+## 3. Mounting Incubating Plugins onto a Local PlatFarm Base
+
+No file copying is required — `pctl` natively scans external plugin directories via `PF_SERVICES_DIR`:
+
+```bash
+cd /path/to/platfarm
+
+# 1. Point PF_SERVICES_DIR in .env to include ../demos/incubating
+#    (use ':' on Linux/macOS, ';' on Windows)
+# PF_SERVICES_DIR=services:../demos/incubating
+
+# 2. Create isolated databases for the incubating services you want to run
+docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_gitpulse OWNER platfarm;"
+
+# 3. Sync manifests and start the target plugin
+./tools/pctl/pctl sync
+docker compose up -d --build svc-gitpulse
+./tools/pctl/pctl check --e2e
+```

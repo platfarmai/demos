@@ -1,0 +1,28 @@
+# Stage 1: build the console SPA
+FROM node:22-alpine AS web
+ARG CN_MIRROR=1
+WORKDIR /web
+COPY web/package.json ./
+RUN if [ "$CN_MIRROR" = "1" ]; then npm config set registry https://registry.npmmirror.com; fi \
+    && npm install --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Go service with the SPA embedded
+FROM golang:1.26.10-alpine AS build
+ARG CN_MIRROR=1
+WORKDIR /src
+ENV GOTOOLCHAIN=auto
+COPY . .
+COPY --from=web /web/dist ./web/dist
+RUN if [ "$CN_MIRROR" = "1" ]; then export GOPROXY="https://goproxy.cn|https://proxy.golang.org|direct"; fi \
+    && go mod tidy \
+    && CGO_ENABLED=0 go build -o /out/server . \
+    && CGO_ENABLED=0 go build -o /out/contract-test ./tests/contract
+
+FROM alpine:3.20
+RUN apk add --no-cache wget
+COPY --from=build /out/server /server
+COPY --from=build /out/contract-test /contract-test
+EXPOSE 8080
+ENTRYPOINT ["/server"]

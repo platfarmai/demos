@@ -1,0 +1,10 @@
+# IDE & OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
+
+# Local build artifacts
+*.exe
+*.log
+**/node_modules/

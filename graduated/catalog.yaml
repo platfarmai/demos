@@ -1,0 +1,29 @@
+# Graduated PlatFarm Standalone Applications & Plugins
+# Apps incubated in platfarmai/demos graduate into dedicated repositories once matured for production.
+
+graduated:
+  - id: svc-cms
+    title: PlatFarm CMS
+    repo: https://github.com/platfarmai/platfarm-cms
+    mount: /api/cms
+    lang: go
+    ui: pf-ui + Admin Console
+    status: graduated
+    install:
+      local_source: pctl install ../platfarm-cms
+      marketplace: pctl market install svc-cms
+    desc: >
+      成员制内容管理系统，完整示范权限词汇表（admin / editor / author 角色矩阵）、
+      内容审核发布流（draft → in_review → published → archived）与管理壳免登嵌入。
+
+  - id: svc-ads
+    title: PlatFarm Ads
+    repo: https://github.com/platfarmai/platfarm-ads
+    mount: /api/ads
+    lang: go
+    status: graduated
+    install:
+      local_source: pctl install ../platfarm-ads
+      marketplace: pctl market install svc-ads
+    desc: >
+      多站点广告位管理、Origin 采集与商业投放独立业务插件。

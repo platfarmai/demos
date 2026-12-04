@@ -1,0 +1,1 @@
+import{d as t,_ as r,G as a,z as n,W as s,o as c}from"./index-CXFolr-5.js";const d=t({__name:"Index",setup(_){const e=r();return a(()=>{e.fetchCameras()}),(m,p)=>{const o=s("router-view");return c(),n(o)}}});export{d as default};

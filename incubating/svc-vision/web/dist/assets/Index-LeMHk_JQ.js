@@ -1,0 +1,1 @@
+import{_ as o}from"./_plugin-vue_export-helper-DlAUqK2U.js";import{o as r,z as t,W as n}from"./index-CXFolr-5.js";const c={};function s(_,a){const e=n("router-view");return r(),t(e)}const p=o(c,[["render",s]]);export{p as default};

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  incubating-go:
+    name: Incubating Plugins Vet & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: incubating/*/go.sum
+
+      - name: Vet, Build, and Test Incubating Services
+        run: |
+          for svc in incubating/*/; do
+            [ -f "${svc}go.mod" ] || continue
+            echo "=== Checking ${svc} ==="
+            go -C "$svc" vet ./...
+            CGO_ENABLED=0 go -C "$svc" build -o /dev/null .
+            if [ -d "${svc}tests/contract" ] && ls "${svc}tests/contract/"*.go >/dev/null 2>&1; then
+              CGO_ENABLED=0 go -C "$svc" build -o /dev/null ./tests/contract
+            fi
+            go -C "$svc" test ./...
+          done
