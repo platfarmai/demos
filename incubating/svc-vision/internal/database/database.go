@@ -2,7 +2,6 @@ package database
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/platfarmai/sdk/go/pform"
 	"github.com/sirupsen/logrus"
@@ -18,10 +17,7 @@ var DB *gorm.DB
 // DSN 由环境变量 VISION_DATABASE_URL 提供。
 // schema 由 specs/015 迁移运行器（根包 migrate.go 委托 pform.MigrateSQL）在启动时自应用。
 func Init(cfg *config.Config) error {
-	dsn := os.Getenv("VISION_DATABASE_URL")
-	if dsn == "" {
-		dsn = os.Getenv("DATABASE_URL")
-	}
+	dsn := pform.EnvDSN("VISION_DATABASE_URL")
 	if dsn == "" {
 		return fmt.Errorf("VISION_DATABASE_URL or DATABASE_URL is required")
 	}

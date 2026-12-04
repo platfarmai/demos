@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,119 @@ func TablePrefix() string {
 // TableName prepends PF_TABLE_PREFIX (if any) to a base table name.
 func TableName(base string) string {
 	return os.Getenv("PF_TABLE_PREFIX") + base
+}
+
+var pgIdentRE = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+
+// AppendSearchPath returns dsn with PostgreSQL search_path=<schema> attached if not already present.
+// Non-PostgreSQL DSNs or invalid/public schema names return dsn unchanged.
+func AppendSearchPath(dsn, schema string) string {
+	trimmed := strings.TrimSpace(dsn)
+	schema = strings.TrimSpace(schema)
+	if trimmed == "" || schema == "" || strings.EqualFold(schema, "public") || !pgIdentRE.MatchString(schema) {
+		return trimmed
+	}
+	if !isPostgresDSN(trimmed) {
+		return trimmed
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			return trimmed
+		}
+		q := u.Query()
+		if q.Get("search_path") == "" && !strings.Contains(q.Get("options"), "search_path") {
+			q.Set("search_path", schema)
+			u.RawQuery = q.Encode()
+		}
+		return u.String()
+	}
+	// libpq key=value DSN
+	if !strings.Contains(lower, "search_path=") {
+		return trimmed + " search_path=" + schema
+	}
+	return trimmed
+}
+
+func extractPostgresSearchPath(dsn string) (schema string, bootstrapDSN string) {
+	lower := strings.ToLower(dsn)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", dsn
+		}
+		q := u.Query()
+		sp := strings.TrimSpace(q.Get("search_path"))
+		if idx := strings.IndexByte(sp, ','); idx > 0 {
+			sp = strings.TrimSpace(sp[:idx])
+		}
+		if sp == "" || strings.EqualFold(sp, "public") || !pgIdentRE.MatchString(sp) {
+			return "", dsn
+		}
+		q.Del("search_path")
+		u.RawQuery = q.Encode()
+		return sp, u.String()
+	}
+	return "", dsn
+}
+
+func ensurePostgresSchema(dsn string) error {
+	schemaName, bootstrapDSN := extractPostgresSearchPath(dsn)
+	if schemaName == "" {
+		return nil
+	}
+	bootDB, err := gorm.Open(postgres.Open(bootstrapDSN), &gorm.Config{
+		Logger: logger.Discard,
+	})
+	if err != nil {
+		return fmt.Errorf("pform: open postgres for schema bootstrap: %w", err)
+	}
+	sqlDB, sErr := bootDB.DB()
+	if sErr == nil {
+		defer sqlDB.Close()
+	}
+	stmt := fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS "%s"`, schemaName)
+	if err := bootDB.Exec(stmt).Error; err != nil {
+		return fmt.Errorf("pform: ensure schema %q: %w", schemaName, err)
+	}
+	return nil
+}
+
+// EnvDSN resolves a service's database DSN with single-DB multi-schema support:
+//  1. Explicit service-specific env var in keys (e.g. CONFIG_DATABASE_URL) — allows dedicated DB override;
+//  2. PF_SHARED_DATABASE_URL (injected from root DATABASE_URL by pctl) + PF_DB_SCHEMA (?search_path=<schema>);
+//  3. DATABASE_URL (+ PF_DB_SCHEMA if set, e.g. isolated plugin or local single-DB dev).
+func EnvDSN(keys ...string) string {
+	schema := strings.TrimSpace(os.Getenv("PF_DB_SCHEMA"))
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			if k == "DATABASE_URL" && schema != "" {
+				return AppendSearchPath(v, schema)
+			}
+			return v
+		}
+	}
+	if shared := strings.TrimSpace(os.Getenv("PF_SHARED_DATABASE_URL")); shared != "" {
+		return AppendSearchPath(shared, schema)
+	}
+	if base := strings.TrimSpace(os.Getenv("DATABASE_URL")); base != "" {
+		return AppendSearchPath(base, schema)
+	}
+	return ""
+}
+
+// MustEnvDSN resolves EnvDSN(keys...) and exits via log.Fatalf if no database URL is configured.
+func MustEnvDSN(keys ...string) string {
+	dsn := EnvDSN(keys...)
+	if dsn == "" {
+		label := "DATABASE_URL"
+		if len(keys) > 0 {
+			label = strings.Join(keys, " / ") + " (or DATABASE_URL)"
+		}
+		log.Fatalf("%s is required", label)
+	}
+	return dsn
 }
 
 type openConfig struct {
@@ -146,6 +260,9 @@ func Open(dsn string, opts ...Option) (*gorm.DB, error) {
 
 	trimmed := strings.TrimSpace(dsn)
 	if isPostgresDSN(trimmed) {
+		if err := ensurePostgresSchema(trimmed); err != nil {
+			return nil, err
+		}
 		db, err := gorm.Open(postgres.Open(trimmed), &gormCfg)
 		if err != nil {
 			return nil, fmt.Errorf("pform: open postgres: %w", err)

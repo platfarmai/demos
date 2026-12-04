@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/platfarmai/sdk/go/pfauth"
 	"github.com/platfarmai/sdk/go/pfinertia"
+	"github.com/platfarmai/sdk/go/pform"
 )
 
 const (
@@ -106,13 +107,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	dbURL := os.Getenv("GITPULSE_DATABASE_URL")
-	if dbURL == "" {
-		dbURL = os.Getenv("DATABASE_URL")
-	}
-	if dbURL == "" {
-		log.Fatal("GITPULSE_DATABASE_URL / DATABASE_URL 未配置")
-	}
+	dbURL := pform.MustEnvDSN("GITPULSE_DATABASE_URL")
 	var err error
 	ormDB, err = initORM(ctx, dbURL)
 	if err != nil {

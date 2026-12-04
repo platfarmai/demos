@@ -64,12 +64,7 @@ cd work/platfarm
 # 1. 在底座 .env 中追加孵化目录（Linux/macOS 用 : 分隔，Windows 用 ; 分隔）
 # PF_SERVICES_DIR=services:../demos/incubating
 
-# 2. 为需要的孵化插件创建独立数据库（首次一次，也可直接用 ./tools/pctl/pctl install ../demos/incubating/svc-pay 一键热插拔）
-docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_pay OWNER platfarm;"
-docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_gitpulse OWNER platfarm;"
-docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_vision OWNER platfarm;"
-
-# 3. 同步路由与编排并热加载网关
+# 2. 同步路由与编排并热加载网关（无需手动建库：服务启动自动在主库创建独立 Schema svc_pay / svc_gitpulse）
 ./tools/pctl/pctl sync
 docker compose up -d --build svc-pay svc-gitpulse
 ./tools/pctl/pctl check --e2e

@@ -37,10 +37,7 @@ var draining atomic.Bool
 
 func main() {
 	mustLoadPub()
-	dsn := envOrDefault("PAY_DATABASE_URL", os.Getenv("DATABASE_URL"))
-	if dsn == "" {
-		log.Fatal("PAY_DATABASE_URL is required")
-	}
+	dsn := pform.MustEnvDSN("PAY_DATABASE_URL")
 	ormDB := openDBWithRetry(dsn)
 	if err := runMigrations(ormDB); err != nil {
 		log.Fatalf("migrate: %v", err)

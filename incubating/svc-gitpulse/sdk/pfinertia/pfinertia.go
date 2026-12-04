@@ -27,6 +27,9 @@ const (
 	HeaderErrorBag         = "X-Inertia-Error-Bag"
 
 	DefaultCookieName = "pf_inertia_flash"
+
+	// DefaultPFUIHead injects PlatFarm's built-in pf-ui Web Components & Tailwind utility sheet.
+	DefaultPFUIHead = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css"><link rel="stylesheet" href="/platform/ui/v1/tw.css"><script type="module" src="/platform/ui/v1/pf-ui.js"></script>`
 )
 
 // Props is an alias for map[string]any for concise Inertia page prop maps.
@@ -466,6 +469,20 @@ func (e *Engine) Redirect(c *gin.Context, targetURL string) {
 // or 302 Found for standard browser visits.
 func (e *Engine) Location(c *gin.Context, targetURL string) {
 	Location(c, targetURL)
+}
+
+// MountConsole is a convenience helper that wires static Vite asset serving (BasePath + "/assets/*filepath")
+// and mounts both BasePath and BasePath + "/" GET routes wrapped with e.Middleware().
+func (e *Engine) MountConsole(r *gin.Engine, renderFn gin.HandlerFunc) {
+	e.MountStatic(r)
+	mw := e.Middleware()
+	base := e.cfg.BasePath
+	if base == "" {
+		r.GET("/", mw, renderFn)
+		return
+	}
+	r.GET(base, mw, renderFn)
+	r.GET(base+"/", mw, renderFn)
 }
 
 // Redirect issues an Inertia-compliant 303 See Other redirect so browsers follow POST/PUT/PATCH/DELETE with GET.

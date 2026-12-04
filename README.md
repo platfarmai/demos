@@ -61,11 +61,7 @@ cd /path/to/platfarm
 #    (use ':' on Linux/macOS, ';' on Windows)
 # PF_SERVICES_DIR=services:../demos/incubating
 
-# 2. Create isolated databases (or simply run: ./tools/pctl/pctl install ../demos/incubating/svc-pay)
-docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_pay OWNER platfarm;"
-docker compose exec postgres psql -U platfarm -d pf_auth -c "CREATE DATABASE pf_svc_gitpulse OWNER platfarm;"
-
-# 3. Sync manifests and start the target plugin
+# 2. Sync manifests and start target plugins (no manual CREATE DATABASE needed — schemas auto-provision on startup)
 ./tools/pctl/pctl sync
 docker compose up -d --build svc-pay svc-gitpulse
 ./tools/pctl/pctl check --e2e

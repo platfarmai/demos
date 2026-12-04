@@ -37,6 +37,8 @@ var (
 
 // Load 读取当前公钥（JWT_PUBLIC_KEY_FILE）与轮换保留的旧公钥（JWT_EXTRA_PUB_DIR/*.pub，文件名即 kid）。
 func Load() {
+	byKID = map[string]*rsa.PublicKey{}
+	acceptSvc = map[string]bool{}
 	path := os.Getenv("JWT_PUBLIC_KEY_FILE")
 	if path == "" {
 		path = "/pf/jwt.pub"
@@ -98,7 +100,7 @@ func Identity(bearer, userToken string) (*Claims, error) {
 	case "access":
 		return claims, nil
 	case "service":
-		if !acceptSvc[claims.Svc] {
+		if !acceptSvc[claims.Svc] && !acceptSvc["*"] {
 			return nil, errors.New("service caller not allowed")
 		}
 		if userToken != "" {
