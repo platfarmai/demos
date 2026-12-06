@@ -1,0 +1,137 @@
+# svc-dex — 100% 非托管多链 DEX 聚合路由与 EIP-712 免 Gas 链下签名订单簿插件
+# 核心原则与能力：
+#   1. 严格非托管安全铁律：绝不触碰用户私钥、绝不托管用户资产、绝不代签交易；所有闪兑与撮合仅输出白名单合约未签名 Calldata；
+#   2. 纯 Go 零 CGO 密码学验签：原生实现 EIP-712 TypedData (secp256k1 ecrecover + EIP-2 低 s 防延展性) 与 Solana Ed25519 订单验签；
+#   3. 多链恒定乘积 AMM 聚合比价引擎：支持单跳与两跳 (TokenIn -> Mid -> TokenOut) 精确大整数寻优、滑点硬上限与价格冲击熔断；
+#   4. DeFAI 智能体原生就绪：向 svc-mesh 暴露 4 个标准 MCP 工具，对构建交易与锁单交割强制启用 HITL 人工审批闸门。
+manifest: v1
+id: svc-dex
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/dex
+  strip_path: false
+  public_routes:
+    - "GET /public/*"
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-chain:chain.read
+    - svc-realtime:publish
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: "管理流动性池路由白名单与分润参数" }
+    - { name: trader, desc: "询价闪兑、签发 EIP-712 限价单与原子撮合" }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: dex.read, desc: "查询盘口深度与闪兑报价" }
+    - { name: dex.trade, desc: "提交链下签名挂单与生成原子交割未签名交易" }
+
+open_api:
+  - { route: "POST /api/dex/swap/quote", scope: dex.read }
+  - { route: "GET /api/dex/orders", scope: dex.read }
+  - { route: "POST /api/dex/swap/build-tx", scope: dex.trade }
+  - { route: "POST /api/dex/orders", scope: dex.trade }
+
+mcp_tools:
+  - name: dex.get_swap_quote
+    desc: 多链非托管 DEX 聚合询价（支持单跳与两跳 AMM 最优路径搜索、价格冲击与滑点风控测算）
+    route: POST /api/dex/swap/quote
+    scope: dex.read
+    required_scope: dex.read
+    input_schema:
+      type: object
+      required: [tokenIn, tokenOut, amountIn]
+      properties:
+        chain: { type: string, description: "目标链标识（ethereum / base / solana）" }
+        chainId: { type: integer, description: "EVM Chain ID（如 1、8453）或 Solana 101" }
+        tokenIn: { type: string, description: "卖出代币合约地址或符号（如 WBTC / ETH / USDC）" }
+        tokenOut: { type: string, description: "买入代币合约地址或符号（如 ETH / USDC）" }
+        amountIn: { type: string, description: "最小精度整数字符串（wei / sats / lamports）" }
+        slippageBps: { type: integer, description: "最大滑点基点（上限 500 = 5%）" }
+  - name: dex.query_orderbook
+    desc: 查询 EIP-712 / Solana 免 Gas 链下签名限价单与 NFT 挂单盘口深度
+    route: GET /api/dex/orders
+    scope: dex.read
+    required_scope: dex.read
+    input_schema:
+      type: object
+      properties:
+        chain: { type: string }
+        assetKind: { type: string, enum: [erc20, erc721, spl] }
+        status: { type: string, enum: [open, reserved, settled, cancelled, expired] }
+        maker: { type: string }
+  - name: dex.build_swap_tx
+    desc: 构建非托管链上闪兑未签名交易载荷（输出白名单路由合约 Calldata，强制触发人工审批确认）
+    route: POST /api/dex/swap/build-tx
+    scope: dex.trade
+    required_scope: dex.trade
+    approval_required: true
+    input_schema:
+      type: object
+      required: [tokenIn, tokenOut, amountIn, recipient]
+      properties:
+        chain: { type: string }
+        chainId: { type: integer }
+        tokenIn: { type: string }
+        tokenOut: { type: string }
+        amountIn: { type: string }
+        recipient: { type: string, description: "接收兑换资产的用户非托管钱包地址" }
+        slippageBps: { type: integer }
+  - name: dex.prepare_order_match
+    desc: 原子预留链下签名挂单并编码 fulfillOrder 未签名链上交割交易载荷（强制触发人工审批确认）
+    route: POST /api/dex/orders/:id/match
+    scope: dex.trade
+    required_scope: dex.trade
+    approval_required: true
+    input_schema:
+      type: object
+      required: [taker]
+      properties:
+        taker: { type: string, description: "吃单方非托管钱包地址" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "非托管 DEX 与链下订单簿"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - DEX_DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - DATABASE_URL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_ACCEPT_SERVICE_TOKENS
+    - PF_OUTBOUND_PROXY
+    - DEX_UPSTREAM_QUOTE_URL
+    - DEX_PARTNER_FEE_BPS
+    - DEX_SETTLEMENT_CONTRACT
+
+data:
+  database: pf_svc_dex
+
+test:
+  command: /contract-test

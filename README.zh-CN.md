@@ -43,6 +43,9 @@ flowchart LR
 | **`svc-realtime`** | [`incubating/svc-realtime`](incubating/svc-realtime) | `/api/realtime` | Go + SSE/WebSocket + `pf-ui` | 零依赖实时推送网关插件：浏览器 SSE + RFC 6455 WebSocket 双协议长连接、`Last-Event-ID` 断线补偿回放与 Redis Pub/Sub 跨机广播 |
 | **`svc-io`** | [`incubating/svc-io`](incubating/svc-io) | `/api/io` | Go + Native XLSX/CSV + `pf-ui` | 异步批量导入导出插件：两阶段租约后台队列、零 CGO 原生 `.xlsx`/防乱码 CSV/JSONL 编解码，深度联动 `svc-file` 预签名归档与失败行报告下载 |
 | **`svc-crypto`** | [`incubating/svc-crypto`](incubating/svc-crypto) | `/api/crypto` | Go + WebCrypto + `pf-ui` | 双向接口加密通信与防重放隧道插件：ECDH P-256 / PSK 动态协商、全密文网关代理（隐藏真实 URL 与参数，目标服务零改代码）与平滑密钥轮换 |
+| **`svc-chain`** | [`incubating/svc-chain`](incubating/svc-chain) | `/api/chain` | Go + Multi-RPC + `pf-ui` | 100% 非托管多链 RPC 熔断容灾池（EVM & Solana）、纯 Go ABI `ownerOf`/`balanceOf`/ENS 域名解析与防分叉回滚（Reorg-Safe）合约事件监听器 |
+| **`svc-nftmail`** | [`incubating/svc-nftmail`](incubating/svc-nftmail) | `/api/nftmail` | Go + ECDH E2EE + `pf-ui` | NFT 身份动态路由与端到端加密邮箱插件：资产即收件地址（随链上 `ownerOf` 自动移交新持有人）、持仓防垃圾门禁与质押邮资（认可退还 / 垃圾罚没） |
+| **`svc-dex`** | [`incubating/svc-dex`](incubating/svc-dex) | `/api/dex` | Go + EIP-712 CLOB + `pf-ui` | 非托管多跳 AMM 最优闪兑聚合路由 + 零 Gas 费 EIP-712 / Solana 链下签名限价单与 NFT 订单簿，输出未签名原子交割 Calldata 并接入 `svc-mesh` 审批闸门 |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | GitHub 仓库提交定时轮询、提交规范检查、Issue 修复周期关联与 AI 中文研发日报/周报 |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | 安防视频监控插件：ONVIF/RTSP 摄像机发现与接入、FFmpeg 录像切片、HLS 实时流、告警与 S3 归档 |
 
@@ -91,6 +94,9 @@ incubating/
   svc-realtime/          SSE + RFC 6455 WebSocket 实时推送网关插件（含 Redis 跨机广播）
   svc-io/                异步批量导入导出中心插件（原生 .xlsx/CSV/JSONL + 联动 svc-file 归档）
   svc-crypto/            双向接口加密通信与防重放全密文隧道插件（ECDH P-256 + AES-256-GCM）
+  svc-chain/             非托管多链 RPC 容灾池、ABI 资产核验与 Reorg-Safe 事件索引底座
+  svc-nftmail/           NFT 身份动态路由、持仓防垃圾门禁与端到端加密邮箱插件
+  svc-dex/               非托管多链闪兑聚合路由与 EIP-712 零 Gas 链下签名订单簿插件
   svc-gitpulse/          研发效能与提交分析插件（孵化中）
   svc-vision/            ONVIF/RTSP 视频监控插件（孵化中）
 graduated/

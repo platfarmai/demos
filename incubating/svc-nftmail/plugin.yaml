@@ -1,0 +1,129 @@
+# svc-nftmail — 100% 非托管 NFT 身份动态所有权路由与端到端加密 (E2EE) Web3 邮箱插件
+# 支持：
+#   1. 动态链上所有权路由 (Dynamic ownerOf Routing)：支持钱包地址、ENS/SNS 域名及 NFT 资产短句柄（如 bayc-8888@nftmail.local / bayc#8888），读取时实时核验链上最新持有者，NFT 易主即刻切换访问权限；
+#   2. 零知识端到端加密信封 (ECDH P-256 + HKDF-SHA256 + AES-256-GCM)：与浏览器 WebCrypto 原生互通，私钥永不触碰服务端，大体积密文自动卸载至 svc-file (S3/MinIO)；
+#   3. Token-Gated 持仓免邮白名单与陌生人微额邮资质押防垃圾：联动 svc-chain 校验发送方持仓，陌生人自动经 svc-billing 冻结质押邮资，收件人认可即退还 (Topup)、标记垃圾即罚没 (Slashed)；
+#   4. 深度联动 svc-realtime 实时推送新信件通知、svc-audit 合规留痕与 svc-mesh 受控 MCP 工具集（发信开启 HITL 人工审批护栏）。
+manifest: v1
+id: svc-nftmail
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/nftmail
+  strip_path: false
+  public_routes:
+    - "GET /public/*"
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-chain:chain.read
+    - svc-billing:charge
+    - svc-billing:topup
+    - svc-file:write
+    - svc-file:read
+    - svc-realtime:publish
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin, desc: "管理 NFT 集合域名映射与全局风控" }
+    - { name: member, desc: "收发加密邮件与管理个人门禁规则" }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: nftmail.read, desc: "读取收件箱与加密信封" }
+    - { name: nftmail.send, desc: "签发 Web3/NFT 邮件" }
+
+open_api:
+  - { route: "GET /api/nftmail/messages", scope: nftmail.read }
+  - { route: "POST /api/nftmail/messages/send", scope: nftmail.send }
+
+mcp_tools:
+  - name: nftmail.list_inbox
+    desc: 查询当前用户名下已绑定钱包收件箱或实时持有的 NFT 资产收件箱加密邮件列表
+    route: GET /api/nftmail/messages
+    scope: nftmail.read
+    required_scope: nftmail.read
+    input_schema:
+      type: object
+      properties:
+        nft_handle: { type: string, description: "可选 NFT 资产句柄（如 bayc-8888 或 bayc#8888），实时校验链上 ownerOf" }
+        wallet: { type: string, description: "可选指定已绑定钱包地址过滤" }
+        folder: { type: string, enum: [inbox, staked, spam, all] }
+  - name: nftmail.read_message
+    desc: 读取指定加密信件详情与 E2EE 密文信封（NFT 邮件实时校验当前链上持有权）
+    route: GET /api/nftmail/messages/:id
+    scope: nftmail.read
+    required_scope: nftmail.read
+    input_schema:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, description: "邮件 ID 或 messageUid" }
+  - name: nftmail.lookup_public_key
+    desc: 解析钱包地址、ENS 域名或 NFT 资产句柄当前持有者的 E2EE P-256 加密公钥与门禁邮资策略
+    route: GET /api/nftmail/public/keys/:handle
+    scope: nftmail.read
+    required_scope: nftmail.read
+    input_schema:
+      type: object
+      required: [handle]
+      properties:
+        handle: { type: string, description: "收件句柄（0x... / vitalik.eth / bayc-8888）" }
+  - name: nftmail.send_mail
+    desc: 向钱包地址、ENS 域名或 NFT 资产句柄发送 E2EE 端到端加密邮件（自动执行 Token-Gated 验资或微额邮资质押）
+    route: POST /api/nftmail/messages/send
+    scope: nftmail.send
+    required_scope: nftmail.send
+    approval_required: true
+    input_schema:
+      type: object
+      required: [to, subject]
+      properties:
+        fromWallet: { type: string }
+        to: { type: string, description: "收件句柄（如 0x...、vitalik.eth 或 bayc-8888@nftmail.local）" }
+        subject: { type: string }
+        encryptionMode: { type: string, enum: [e2ee_p256_aesgcm, plaintext] }
+        ephemeralPubKey: { type: string }
+        ivHex: { type: string }
+        ciphertext: { type: string }
+        plaintext: { type: string }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "NFT 身份加密邮箱"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - NFTMAIL_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - S3_INTERNAL_ENDPOINT
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_ACCEPT_SERVICE_TOKENS
+
+data:
+  database: pf_svc_nftmail
+
+test:
+  command: /contract-test

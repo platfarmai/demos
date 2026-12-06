@@ -1,0 +1,131 @@
+# svc-chain — 100% 非托管多链 RPC 容灾网关与防区块重组 (Reorg-Safe) 事件索引中心插件
+# 支持：
+#   1. 100% 非托管安全红线：绝不触碰私钥、助记词或托管签名，在 /rpc/call 层严格拦截 eth_sendTransaction / personal_sign / eth_sign / importRawKey 等敏感方法（403 Forbidden）；
+#   2. 健康感知多节点自动容灾池：按 (priority ASC, ewma_ms ASC) 智能选路，上游超时/429/5xx 自动累加失败并在连续 3 次失败后触发 30 秒熔断器，零感知切换备用 RPC，内置防 SSRF 与 PF_OUTBOUND_PROXY 出网代理支持；
+#   3. 纯 Go 零 CGO ABI 与多链资产核验：内置 Keccak-256、EIP-55 校验和、ERC-721/1155 ownerOf、原生币/ERC-20/1155/SPL balanceOf、ENS Namehash 解析及 15s 内存读缓存；
+#   4. 防分叉重组 (Reorg-Safe) 事件索引器：基于确认块深度 (confirmations_required) 与区块哈希检查点 (chain_block_checkpoints) 自动检测分叉回滚，标记分叉事件为 reorged 并联动 svc-realtime 推送与 svc-audit 审计。
+manifest: v1
+id: svc-chain
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/chain
+  strip_path: false
+  public_routes:
+    - "GET /public/*"
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-realtime:publish
+    - svc-audit:write
+    - svc-config:read
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理多链 RPC 池与监听规则 }
+    - { name: viewer, desc: 查询链上状态与已确认事件 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: chain.read, desc: 链上只读查询与资产核验 }
+    - { name: chain.watch, desc: 注册合约事件监听 }
+    - { name: chain.broadcast, desc: 转发客户端已签名裸交易 }
+
+open_api:
+  - { route: "POST /api/chain/query/owner-of", scope: chain.read }
+  - { route: "POST /api/chain/query/balance", scope: chain.read }
+  - { route: "POST /api/chain/query/resolve", scope: chain.read }
+  - { route: "GET /api/chain/events", scope: chain.read }
+
+mcp_tools:
+  - name: chain.query_owner_of
+    desc: 非托管查询链上 NFT (ERC-721 / ERC-1155 / SPL) 当前持有者地址（支持多节点容灾与 15s 缓存）
+    route: POST /api/chain/query/owner-of
+    scope: chain.read
+    required_scope: chain.read
+    input_schema:
+      type: object
+      required: [chain, contract]
+      properties:
+        chain: { type: string }
+        contract: { type: string }
+        tokenId: { type: string }
+        tokenStandard: { type: string, enum: [erc721, erc1155, spl] }
+  - name: chain.query_balance
+    desc: 查询钱包在指定链上的原生代币或 ERC-20 / ERC-721 / ERC-1155 / SPL 合约资产余额
+    route: POST /api/chain/query/balance
+    scope: chain.read
+    required_scope: chain.read
+    input_schema:
+      type: object
+      required: [chain, address]
+      properties:
+        chain: { type: string }
+        address: { type: string }
+        contract: { type: string }
+        tokenId: { type: string }
+        tokenStandard: { type: string, enum: [native, erc20, erc721, erc1155, spl] }
+  - name: chain.resolve_name
+    desc: 解析 ENS (.eth)、Solana (.sol)、租户域名别名或校验标准钱包地址格式
+    route: POST /api/chain/query/resolve
+    scope: chain.read
+    required_scope: chain.read
+    input_schema:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        chain: { type: string }
+  - name: chain.list_events
+    desc: 查询当前租户已确认或已分叉回滚 (confirmed / reorged) 的链上合约事件索引记录
+    route: GET /api/chain/events
+    scope: chain.read
+    required_scope: chain.read
+    input_schema:
+      type: object
+      properties:
+        chain: { type: string }
+        watcherId: { type: integer }
+        status: { type: string, enum: [confirmed, reorged] }
+        page: { type: integer }
+        perPage: { type: integer }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "多链网关与区块索引"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - CHAIN_DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - DATABASE_URL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+    - CHAIN_ALLOW_LOCAL_RPC
+
+data:
+  database: pf_svc_chain
+
+test:
+  command: /contract-test
