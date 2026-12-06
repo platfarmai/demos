@@ -1,0 +1,107 @@
+# svc-scout — 合规网页阅读提纯与多源行业资讯情报中心插件
+# 支持：
+#   1. 严格合规护栏：防 SSRF 内网保护、robots.txt 协议缓存校验、每域名日配额与礼貌速率、验证码/挑战门即刻停机告警（绝不绕过或破解）；
+#   2. 双层抓取与高纯度提纯：L1 极速条件 HTTP (ETag/Last-Modified 304) + L2 可选 SCOUT_BROWSER_URL 动态渲染与合法接口数据包捕获，自动输出 Clean Markdown 与八爪鱼式声明式字段抽取；
+#   3. 三模式采集流水线：RSS 2.0 / Atom 1.0 / JSON Feed、Sitemap 增量巡检、列表→详情 (list_detail) 自动去重入库；
+#   4. 生态闭环联动：一键自动同步 svc-rag 混合检索知识库、svc-io 远程图片归档、svc-realtime 实时状态推送与 svc-audit 合规审计。
+manifest: v1
+id: svc-scout
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/scout
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-rag:rag.write
+    - svc-io:io.write
+    - svc-ai:call
+    - svc-realtime:publish
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理资讯采集源、八爪鱼式抽取流水线与配额策略 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: scout.read, desc: 查询已采集资讯情报与提取网页干净 Markdown }
+    - { name: scout.write, desc: 配置资讯源与触发采集任务 }
+
+open_api:
+  - { route: "POST /api/scout/extract", scope: scout.read }
+  - { route: "GET /api/scout/items", scope: scout.read }
+
+mcp_tools:
+  - name: scout.extract_url
+    desc: 合规提取公开网页高纯度 Clean Markdown、元数据与结构化字段（支持 robots.txt 与双层渲染）
+    route: POST /api/scout/extract
+    scope: scout.read
+    input_schema:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string }
+        renderMode: { type: string, enum: [auto, http, browser] }
+        waitSelector: { type: string }
+        captureApiPattern: { type: string }
+        saveItem: { type: boolean }
+  - name: scout.list_items
+    desc: 检索当前租户已采集去重的行业资讯与站点情报列表
+    route: GET /api/scout/items
+    scope: scout.read
+    input_schema:
+      type: object
+      properties:
+        sourceId: { type: integer }
+        q: { type: string }
+        page: { type: integer }
+        perPage: { type: integer }
+  - name: scout.run_source
+    desc: 立即触发指定资讯订阅源（RSS/Sitemap/列表→详情规则）增量巡检
+    route: POST /api/scout/sources/run
+    scope: scout.write
+    input_schema:
+      type: object
+      required: [sourceId]
+      properties:
+        sourceId: { type: integer }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "情报采集"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - SCOUT_DATABASE_URL
+    - DATABASE_URL
+    - SCOUT_BROWSER_URL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_scout
+
+test:
+  command: /contract-test
