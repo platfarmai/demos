@@ -23,7 +23,7 @@ const (
 	wsOpcodeClose   = 0x8
 	wsOpcodePing    = 0x9
 	wsOpcodePong    = 0xA
-	wsMaxClientSize = 64 << 10
+	wsMaxClientSize = 1 << 20 // 1 MiB
 )
 
 func computeWSAcceptKey(secKey string) string {
@@ -40,7 +40,7 @@ func headerContainsToken(hdrValue, token string) bool {
 	return false
 }
 
-// wsConn wraps a hijacked TCP socket with RFC 6455 frame read/write operations.
+// wsConn wraps a hijacked TCP socket with zero-dependency RFC 6455 frame read/write operations.
 type wsConn struct {
 	conn      net.Conn
 	rw        *bufio.ReadWriter
@@ -193,6 +193,12 @@ func (w *wsConn) ReadFrame() (opcode byte, payload []byte, err error) {
 // PumpClientControlLoop processes client Ping (0x9 -> 0xA Pong) and Close (0x8) frames
 // until EOF, close handshake, or socket error.
 func (w *wsConn) PumpClientControlLoop(closedCh chan<- struct{}) {
+	w.PumpClientLoop(closedCh, nil)
+}
+
+// PumpClientLoop processes client Ping, Pong, Close, and bidirectional Text (0x1) frames
+// until EOF, close handshake, or socket error.
+func (w *wsConn) PumpClientLoop(closedCh chan<- struct{}, onText func(payload []byte)) {
 	defer close(closedCh)
 	for {
 		_ = w.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -218,8 +224,12 @@ func (w *wsConn) PumpClientControlLoop(closedCh chan<- struct{}) {
 			return
 		case wsOpcodePong:
 			// Keepalive acknowledged.
+		case wsOpcodeText:
+			if onText != nil && len(payload) > 0 {
+				onText(payload)
+			}
 		default:
-			// Ignore unsolicited client text/binary frames on push channel.
+			// Ignore unsupported opcodes.
 		}
 	}
 }

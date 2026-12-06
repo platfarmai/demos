@@ -1,4 +1,4 @@
-# Stage 1: 构建 Inertia + Vue 3 + pf-ui 实时推送监控与在线广播调试台 SPA
+# Stage 1: 构建 Inertia + Vue 3 + pf-ui 实时网关监控与在线广播调试台 SPA
 FROM node:22-alpine AS web
 ARG CN_MIRROR=1
 WORKDIR /web
@@ -26,5 +26,5 @@ RUN apk add --no-cache ca-certificates wget
 COPY --from=build /out/server /server
 COPY --from=build /out/contract-test /contract-test
 COPY plugin.yaml /.platfarm/plugin.yaml
-EXPOSE 8080
+EXPOSE 8080 9090 9091 9443/udp
 ENTRYPOINT ["/server"]

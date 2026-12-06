@@ -1,12 +1,15 @@
-# svc-realtime — 多租户实时事件推送中心（SSE + 零依赖 RFC 6455 WebSocket + 可选 Redis Pub/Sub 集群横向广播）
+# svc-realtime — PlatFarm 统一多协议实时连接网关插件（v0.2.0）
 # 支持：
 #   1. GET /api/realtime/stream — 浏览器原生 EventSource (SSE)，支持 Last-Event-ID / ?sinceId= 断线消息补偿回放与心跳保活；
-#   2. GET /api/realtime/ws — 零第三方依赖 RFC 6455 标准 WebSocket 双向连接（支持 Ping/Pong/Close 帧与低延迟文本帧推送）；
-#   3. POST /api/realtime/publish — 管理员或授权微服务（svc-realtime:publish）按租户、目标用户或主题实时投递事件并持久化账本；
-#   4. 可选 PF_REDIS_URL 零依赖原生 TCP RESP Pub/Sub 跨副本广播总线，未配置或不可达时自动平滑降级为单机内存 Hub。
+#   2. GET /api/realtime/ws — 零第三方依赖 RFC 6455 标准全双工 WebSocket（支持 subscribe/unsubscribe/publish/rpc __ack/ping-pong）；
+#   3. Native TCP Gateway (REALTIME_TCP_ADDR) — 自动识别 NDJSON ('{') 或 4 字节大端长度前缀帧协议；
+#   4. Native gRPC Gateway (REALTIME_GRPC_ADDR) — 原生 google.golang.org/grpc JSON Codec（Unary Publish/Presence + Subscribe + 双向 Stream）；
+#   5. Native QUIC Gateway (REALTIME_QUIC_ADDR) — 原生 quic-go UDP/TLS 1.3 双向流网关（ALPN pf-realtime/1，复用 NDJSON/Length-Prefixed 帧）；
+#   6. Presence / Rooms & Upstream HTTP RPC Dispatch — 房间在线状态、room:* 自动 presence.join/leave、管理员踢人、事件到上游 HTTP RPC 路由分发；
+#   7. 可选 PF_REDIS_URL 零依赖原生 TCP RESP Pub/Sub 跨副本广播总线，未配置或不可达时自动平滑降级为单机内存 Hub。
 manifest: v1
 id: svc-realtime
-version: 0.1.0
+version: 0.2.0
 lang: go
 trust: first-party
 
@@ -30,16 +33,16 @@ limits:
 
 roles:
   vocabulary:
-    - { name: admin, desc: 管理实时连接监控、查看全租户事件账本与在线广播调试 }
+    - { name: admin, desc: 管理多协议实时连接监控、房间在线态踢人、上游 RPC 路由配置、事件账本与广播调试 }
   bootstrap: platform-admin=admin
 
 exposes:
   scopes:
-    - { name: publish, desc: 向指定租户、用户或主题实时推送 WebSocket / SSE 事件 }
+    - { name: publish, desc: 向指定租户、用户或主题实时推送 SSE / WebSocket / TCP / gRPC / QUIC 事件 }
 
 mcp_tools:
   - name: realtime.push
-    desc: 向在线前端浏览器实时推送 WebSocket / SSE 通知或任务进度事件
+    desc: 向在线多协议客户端（SSE / WebSocket / TCP / gRPC / QUIC）实时推送通知或业务事件
     route: POST /api/realtime/publish
     scope: publish
     input_schema:
@@ -51,11 +54,19 @@ mcp_tools:
         topic: { type: string }
         event: { type: string }
         data: { type: object }
+  - name: realtime.presence
+    desc: 查询指定租户或房间主题（如 room:lobby）当前的在线用户数、连接数与多协议分布快照
+    route: GET /api/realtime/presence
+    input_schema:
+      type: object
+      properties:
+        tenantId: { type: integer }
+        topic: { type: string }
 
 admin_ui:
   path: /console
   embed: true
-  title: "实时推送"
+  title: "实时网关"
 
 runtime:
   port: 8080
@@ -64,6 +75,12 @@ runtime:
     - REALTIME_DATABASE_URL
     - DATABASE_URL
     - PF_REDIS_URL
+    - REALTIME_TCP_ADDR
+    - REALTIME_GRPC_ADDR
+    - REALTIME_QUIC_ADDR
+    - REALTIME_TLS_CERT
+    - REALTIME_TLS_KEY
+    - REALTIME_PROTOCOL_SECRET
 
 data:
   database: pf_svc_realtime

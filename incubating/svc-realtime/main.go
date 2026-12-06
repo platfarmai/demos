@@ -1,4 +1,5 @@
-// svc-realtime — 多租户实时事件推送插件（SSE 断线重放 + 零依赖 RFC 6455 WebSocket + 可选 Redis Pub/Sub 跨副本广播）。
+// svc-realtime — PlatFarm 统一多协议实时连接网关插件（v0.2.0）
+// 支持 SSE + 全双工 RFC 6455 WebSocket + 原生 TCP (NDJSON / 4字节长度前缀) + 原生 gRPC + 原生 QUIC + Presence/Rooms + 上游 HTTP RPC 分发 + Redis Pub/Sub。
 package main
 
 import (
@@ -6,6 +7,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -24,6 +26,7 @@ import (
 	"github.com/platfarmai/sdk/go/pfinertia"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
+	"platfarm/sdk/go/metrics"
 )
 
 const (
@@ -70,6 +73,22 @@ type PublishRequest struct {
 	Payload  json.RawMessage `json:"payload"`
 }
 
+// KickRequest represents the JSON body accepted by POST /api/realtime/kick.
+type KickRequest struct {
+	TenantID *int   `json:"tenantId"`
+	UserID   int    `json:"userId"`
+	ClientID string `json:"clientId"`
+}
+
+// UpsertRouteRequest represents the JSON body accepted by POST /api/realtime/routes.
+type UpsertRouteRequest struct {
+	TenantID     *int   `json:"tenantId"`
+	EventPattern string `json:"eventPattern"`
+	TargetURL    string `json:"targetUrl"`
+	TimeoutMS    int    `json:"timeoutMs"`
+	Enabled      *bool  `json:"enabled"`
+}
+
 func main() {
 	if strings.TrimSpace(os.Getenv("PF_ACCEPT_SERVICE_TOKENS")) == "" {
 		_ = os.Setenv("PF_ACCEPT_SERVICE_TOKENS", "*")
@@ -96,10 +115,48 @@ func main() {
 		}
 	}()
 
+	gw := NewGateway(db, hub, bus)
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	var (
+		tcpGW  *TCPGateway
+		grpcGW *GRPCGateway
+		quicGW *QUICGateway
+	)
+	if tcpAddr := strings.TrimSpace(os.Getenv("REALTIME_TCP_ADDR")); tcpAddr != "" {
+		var err error
+		tcpGW, err = StartTCPGateway(rootCtx, tcpAddr, gw)
+		if err != nil {
+			log.Fatalf("start TCP gateway on %s: %v", tcpAddr, err)
+		}
+		log.Printf("svc-realtime TCP gateway listening on %s (NDJSON & 4-byte length-prefixed)", tcpGW.Addr())
+	}
+	if grpcAddr := strings.TrimSpace(os.Getenv("REALTIME_GRPC_ADDR")); grpcAddr != "" {
+		var err error
+		grpcGW, err = StartGRPCGateway(grpcAddr, gw)
+		if err != nil {
+			log.Fatalf("start gRPC gateway on %s: %v", grpcAddr, err)
+		}
+		log.Printf("svc-realtime gRPC gateway listening on %s (%s)", grpcGW.Addr(), grpcServiceName)
+	}
+	if quicAddr := strings.TrimSpace(os.Getenv("REALTIME_QUIC_ADDR")); quicAddr != "" {
+		var err error
+		quicGW, err = StartQUICGateway(rootCtx, quicAddr, os.Getenv("REALTIME_TLS_CERT"), os.Getenv("REALTIME_TLS_KEY"), gw)
+		if err != nil {
+			log.Fatalf("start QUIC gateway on %s: %v", quicAddr, err)
+		}
+		log.Printf("svc-realtime QUIC gateway listening on %s (ALPN %s)", quicGW.Addr(), quicALPN)
+	}
+
 	gin.SetMode(gin.ReleaseMode)
-	srv := &http.Server{Addr: ":8080", Handler: newRouter(db, hub, bus)}
+	r := newRouterWithGateway(gw)
+	srv := &http.Server{
+		Addr:    ":8080",
+		Handler: metrics.Middleware("svc-realtime", r),
+	}
 	go func() {
-		log.Println("svc-realtime listening on :8080")
+		log.Println("svc-realtime HTTP/SSE/WS gateway listening on :8080")
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
@@ -109,6 +166,18 @@ func main() {
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
 	draining.Store(true)
+	rootCancel()
+
+	if tcpGW != nil {
+		_ = tcpGW.Close()
+	}
+	if grpcGW != nil {
+		grpcGW.Stop()
+	}
+	if quicGW != nil {
+		_ = quicGW.Close()
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
@@ -139,11 +208,33 @@ func bearerHeader(c *gin.Context) string {
 			authz = "Bearer " + strings.TrimSpace(ck)
 		}
 	}
+	if authz == "" {
+		if tok := strings.TrimSpace(c.Query("token")); tok != "" {
+			if strings.HasPrefix(tok, "Bearer ") {
+				authz = tok
+			} else {
+				authz = "Bearer " + tok
+			}
+		}
+	}
 	return authz
 }
 
 func identity(c *gin.Context) (*pfauth.Claims, error) {
 	return pfauth.Identity(bearerHeader(c), c.GetHeader("X-PF-User-Token"))
+}
+
+func requireAdmin(c *gin.Context) (*pfauth.Claims, bool) {
+	claims, err := identity(c)
+	if err != nil || claims == nil {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+		return nil, false
+	}
+	if claims.Role != "admin" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+		return nil, false
+	}
+	return claims, true
 }
 
 func hasServicePublishScope(claims *pfauth.Claims) bool {
@@ -242,16 +333,13 @@ func rowToOutboundEvent(row RealtimeMessageRow) OutboundEvent {
 }
 
 func loadMissedMessages(db *gorm.DB, sinceID int64, sub *Subscriber) ([]OutboundEvent, error) {
-	if sinceID <= 0 {
+	if sinceID <= 0 || db == nil {
 		return nil, nil
 	}
 	q := db.Model(&RealtimeMessageRow{}).
 		Where("tenant_id = ? AND id > ? AND (user_id = 0 OR user_id = ?)", sub.TenantID, sinceID, sub.UserID)
-	if !sub.Wildcard {
-		topics := make([]string, 0, len(sub.Topics))
-		for t := range sub.Topics {
-			topics = append(topics, t)
-		}
+	if !sub.IsWildcard() {
+		topics := sub.TopicsList()
 		q = q.Where("topic IN ?", topics)
 	}
 	var rows []RealtimeMessageRow
@@ -345,15 +433,20 @@ func queryHistory(db *gorm.DB, claims *pfauth.Claims, tenantFilterRaw, topicFilt
 }
 
 func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
-	if hub == nil {
-		hub = NewHub()
-	}
+	return newRouterWithGateway(NewGateway(db, hub, bus))
+}
+
+func newRouterWithGateway(gw *Gateway) *gin.Engine {
+	db := gw.DB
+	hub := gw.Hub
+	bus := gw.Bus
+
 	subFS, err := fs.Sub(distFS, "web/dist")
 	if err != nil {
 		panic(err)
 	}
 	inertia := pfinertia.New(pfinertia.Config{
-		RootTitle: "实时推送中心 · svc-realtime",
+		RootTitle: "实时网关中心 · svc-realtime",
 		BasePath:  consolePrefix,
 		DistFS:    subFS,
 		EntryName: "src/main.js",
@@ -385,6 +478,7 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
+	r.GET("/metrics", gin.WrapH(metrics.Handler()))
 
 	// 契约三件套认证探针
 	r.GET(mount+"/me", func(c *gin.Context) {
@@ -421,7 +515,7 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 		muxAsMessage := c.Query("mux") == "1"
 
 		// 先注册订阅再查询补偿账本，确保高并发下零漏消息、零重复投递
-		sub := hub.Register(claims.TenantId, claims.UserId, claims.Username, "sse", c.Query("topics"))
+		sub := hub.RegisterWithRole(claims.TenantId, claims.UserId, claims.Username, claims.Role, claims.TokenType == "service", "sse", c.Query("topics"))
 		defer hub.Unregister(sub.ID)
 
 		c.Writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -458,6 +552,8 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 			select {
 			case <-reqCtx.Done():
 				return
+			case <-sub.Done():
+				return
 			case ev := <-sub.Ch:
 				if ev.ID > 0 && ev.ID <= maxReplayedID {
 					continue
@@ -474,7 +570,7 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 		}
 	})
 
-	// 2. 零依赖 RFC 6455 标准 WebSocket 实时通道
+	// 2. 零依赖 RFC 6455 标准全双工 WebSocket 实时通道
 	r.GET(mount+"/ws", func(c *gin.Context) {
 		claims, authErr := identity(c)
 		if authErr != nil || claims == nil {
@@ -489,8 +585,9 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 		}
 		defer ws.Close()
 
-		sub := hub.Register(claims.TenantId, claims.UserId, claims.Username, "ws", c.Query("topics"))
+		sub := hub.RegisterWithRole(claims.TenantId, claims.UserId, claims.Username, claims.Role, claims.TokenType == "service", "ws", c.Query("topics"))
 		defer hub.Unregister(sub.ID)
+		sub.SetCloser(func() { ws.Close() })
 
 		var maxReplayedID int64
 		if sinceID > 0 {
@@ -507,8 +604,21 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 			}
 		}
 
+		wsCtx, wsCancel := context.WithCancel(context.Background())
+		defer wsCancel()
+
 		clientClosed := make(chan struct{})
-		go ws.PumpClientControlLoop(clientClosed)
+		go ws.PumpClientLoop(clientClosed, func(payload []byte) {
+			var frame ClientFrame
+			if err := json.Unmarshal(payload, &frame); err != nil {
+				_ = ws.WriteText(marshalAckError("", "invalid JSON frame"))
+				return
+			}
+			reply, shouldReply := gw.HandleClientFrame(wsCtx, sub, frame)
+			if shouldReply && len(reply) > 0 {
+				_ = ws.WriteText(reply)
+			}
+		})
 
 		pingTicker := time.NewTicker(wsPingInterval)
 		defer pingTicker.Stop()
@@ -516,6 +626,9 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 		for {
 			select {
 			case <-clientClosed:
+				return
+			case <-sub.Done():
+				_ = ws.sendCloseCode(1000)
 				return
 			case ev := <-sub.Ch:
 				if ev.ID > 0 && ev.ID <= maxReplayedID {
@@ -548,16 +661,6 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 			return
 		}
 
-		evName := sanitizeSSEField(in.Event)
-		if evName == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "event name is required"})
-			return
-		}
-		topic := sanitizeSSEField(in.Topic)
-		if topic == "" || topic == "*" {
-			topic = "default"
-		}
-
 		targetTenant := claims.TenantId
 		if in.TenantID != nil {
 			if *in.TenantID < 0 {
@@ -578,45 +681,182 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 			sender = fmt.Sprintf("user:%d", claims.UserId)
 		}
 
-		payloadJSON := normalizePayloadJSON(in.Data, in.Payload)
-		row := RealtimeMessageRow{
-			TenantID:    targetTenant,
-			UserID:      in.UserID,
-			Topic:       topic,
-			Event:       evName,
-			PayloadJSON: payloadJSON,
-			Sender:      sender,
-			CreatedAt:   time.Now().UTC(),
+		res, pErr := gw.PublishEvent(c.Request.Context(), PublishInput{
+			TenantID: targetTenant,
+			UserID:   in.UserID,
+			Topic:    in.Topic,
+			Event:    in.Event,
+			Data:     in.Data,
+			Payload:  in.Payload,
+			Sender:   sender,
+		})
+		if pErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": pErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, res)
+	})
+
+	// 4. Presence & Rooms（房间在线态与管理员踢人）
+	r.GET(mount+"/presence", func(c *gin.Context) {
+		claims, authErr := identity(c)
+		if authErr != nil || claims == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+			return
+		}
+		targetTenant := claims.TenantId
+		if claims.Role == "admin" || claims.TokenType == "service" {
+			if rawT := strings.TrimSpace(c.Query("tenantId")); rawT != "" {
+				if tid, convErr := strconv.Atoi(rawT); convErr == nil && tid >= 0 {
+					targetTenant = tid
+				}
+			}
+		}
+		snap := hub.PresenceSnapshot(targetTenant, c.Query("topic"))
+		c.JSON(http.StatusOK, snap)
+	})
+
+	r.POST(mount+"/kick", func(c *gin.Context) {
+		claims, ok := requireAdmin(c)
+		if !ok {
+			return
+		}
+		var in KickRequest
+		if err := c.ShouldBindJSON(&in); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid kick JSON body"})
+			return
+		}
+		if strings.TrimSpace(in.ClientID) == "" && in.UserID <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "userId or clientId is required"})
+			return
+		}
+		targetTenant := claims.TenantId
+		if in.TenantID != nil {
+			targetTenant = *in.TenantID
+		} else if strings.TrimSpace(in.ClientID) != "" {
+			targetTenant = -1
+		}
+		kicked := hub.Kick(targetTenant, in.UserID, in.ClientID)
+		c.JSON(http.StatusOK, gin.H{
+			"ok":     true,
+			"kicked": kicked,
+		})
+	})
+
+	// 5. 上游事件到 HTTP RPC 路由规则管理（Admin CRUD）
+	r.GET(mount+"/routes", func(c *gin.Context) {
+		if _, ok := requireAdmin(c); !ok {
+			return
+		}
+		q := db.Model(&RealtimeRouteRow{})
+		if rawT := strings.TrimSpace(c.Query("tenantId")); rawT != "" && !strings.EqualFold(rawT, "all") {
+			if tid, err := strconv.Atoi(rawT); err == nil && tid >= 0 {
+				q = q.Where("tenant_id = ?", tid)
+			}
+		}
+		var items []RealtimeRouteRow
+		if err := q.Order("id ASC").Find(&items).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"items": items})
+	})
+
+	r.POST(mount+"/routes", func(c *gin.Context) {
+		claims, ok := requireAdmin(c)
+		if !ok {
+			return
+		}
+		var in UpsertRouteRequest
+		if err := c.ShouldBindJSON(&in); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid route JSON body"})
+			return
+		}
+		pattern := strings.TrimSpace(in.EventPattern)
+		if pattern == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "eventPattern is required"})
+			return
+		}
+		targetURL := strings.TrimSpace(in.TargetURL)
+		if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "targetUrl must start with http:// or https://"})
+			return
+		}
+		tenantID := claims.TenantId
+		if in.TenantID != nil {
+			if *in.TenantID < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "tenantId must be >= 0"})
+				return
+			}
+			tenantID = *in.TenantID
+		}
+		timeoutMS := in.TimeoutMS
+		if timeoutMS <= 0 {
+			timeoutMS = defaultRouteTimeoutMS
+		}
+		enabled := true
+		if in.Enabled != nil {
+			enabled = *in.Enabled
+		}
+		now := time.Now().UTC()
+
+		var existing RealtimeRouteRow
+		findErr := db.Where("tenant_id = ? AND event_pattern = ?", tenantID, pattern).First(&existing).Error
+		if findErr == nil {
+			existing.TargetURL = targetURL
+			existing.TimeoutMS = timeoutMS
+			existing.Enabled = enabled
+			existing.UpdatedAt = now
+			if err := db.Save(&existing).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, existing)
+			return
+		}
+		if !errors.Is(findErr, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": findErr.Error()})
+			return
+		}
+
+		row := RealtimeRouteRow{
+			TenantID:     tenantID,
+			EventPattern: pattern,
+			TargetURL:    targetURL,
+			TimeoutMS:    timeoutMS,
+			Enabled:      enabled,
+			CreatedAt:    now,
+			UpdatedAt:    now,
 		}
 		if err := db.Create(&row).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-
-		hub.RecordPublished()
-		outEv := rowToOutboundEvent(row)
-		deliveredLocal := hub.DeliverLocal(outEv)
-		if deliveredLocal > 0 {
-			_ = db.Model(&RealtimeMessageRow{}).
-				Where("id = ?", row.ID).
-				UpdateColumn("delivered_count", gorm.Expr("delivered_count + ?", deliveredLocal)).Error
-		}
-		if bus != nil && bus.Enabled() {
-			_ = bus.Publish(outEv)
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"ok":             true,
-			"id":             row.ID,
-			"deliveredLocal": deliveredLocal,
-			"tenantId":       row.TenantID,
-			"userId":         row.UserID,
-			"topic":          row.Topic,
-			"event":          row.Event,
-		})
+		c.JSON(http.StatusOK, row)
 	})
 
-	// 4. 实时连接指标与历史事件账本查询
+	r.DELETE(mount+"/routes/:id", func(c *gin.Context) {
+		if _, ok := requireAdmin(c); !ok {
+			return
+		}
+		id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
+		if err != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid route id"})
+			return
+		}
+		res := db.Delete(&RealtimeRouteRow{}, id)
+		if res.Error != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
+			return
+		}
+		if res.RowsAffected == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "route not found"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "deleted": id})
+	})
+
+	// 6. 实时连接指标与历史事件账本查询
 	r.GET(mount+"/stats", func(c *gin.Context) {
 		claims, authErr := identity(c)
 		if authErr != nil || claims == nil {
@@ -646,7 +886,7 @@ func newRouter(db *gorm.DB, hub *Hub, bus *RedisBus) *gin.Engine {
 		})
 	})
 
-	// 5. Inertia + Vue 3 + pf-ui 管理后台
+	// 7. Inertia + Vue 3 + pf-ui 管理后台
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
 		isAdmin := authErr == nil && claims != nil && claims.Role == "admin"

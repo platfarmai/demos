@@ -14,7 +14,7 @@ import (
 
 const defaultSubscriberBuffer = 64
 
-// OutboundEvent is the canonical wire payload delivered to SSE and WebSocket subscribers.
+// OutboundEvent is the canonical wire payload delivered to SSE, WebSocket, TCP, gRPC, and QUIC subscribers.
 type OutboundEvent struct {
 	ID        int64           `json:"id"`
 	TenantID  int             `json:"tenantId"`
@@ -26,22 +26,33 @@ type OutboundEvent struct {
 	CreatedAt string          `json:"createdAt"`
 }
 
-// Subscriber represents an active SSE or WebSocket client connection.
+// Subscriber represents an active multi-protocol client connection ("sse" | "ws" | "tcp" | "grpc" | "quic").
 type Subscriber struct {
-	ID          string
-	TenantID    int
-	UserID      int
-	Username    string
-	Protocol    string // "sse" | "ws"
-	Topics      map[string]bool
-	Wildcard    bool
+	ID        string
+	TenantID  int
+	UserID    int
+	Username  string
+	Role      string
+	IsService bool
+	Protocol  string // "sse" | "ws" | "tcp" | "grpc" | "quic"
+
+	mu       sync.RWMutex
+	Topics   map[string]bool
+	Wildcard bool
+
 	Ch          chan OutboundEvent
 	ConnectedAt time.Time
 	Delivered   atomic.Int64
 	Dropped     atomic.Int64
+
+	done      chan struct{}
+	closeOnce sync.Once
+	closeMu   sync.Mutex
+	closed    bool
+	onClose   func()
 }
 
-// SubscriberSnapshot is a JSON-safe view of a live subscriber for admin diagnostics.
+// SubscriberSnapshot is a JSON-safe view of a live subscriber for admin diagnostics and presence.
 type SubscriberSnapshot struct {
 	ID          string   `json:"id"`
 	TenantID    int      `json:"tenantId"`
@@ -54,12 +65,16 @@ type SubscriberSnapshot struct {
 	Dropped     int64    `json:"dropped"`
 }
 
-// HubStats summarizes real-time hub metrics.
+// HubStats summarizes real-time hub metrics across all supported protocols.
 type HubStats struct {
 	NodeID            string               `json:"nodeId"`
 	ActiveConnections int                  `json:"activeConnections"`
 	SSEConnections    int                  `json:"sseConnections"`
 	WSConnections     int                  `json:"wsConnections"`
+	TCPConnections    int                  `json:"tcpConnections"`
+	GRPCConnections   int                  `json:"grpcConnections"`
+	QUICConnections   int                  `json:"quicConnections"`
+	ByProtocol        map[string]int       `json:"byProtocol"`
 	TenantConnections int                  `json:"tenantConnections"`
 	PublishedTotal    int64                `json:"publishedTotal"`
 	DeliveredTotal    int64                `json:"deliveredTotal"`
@@ -127,8 +142,28 @@ func ParseTopics(raw string) (topics map[string]bool, ordered []string, wildcard
 	return topics, ordered, wildcard
 }
 
+func normalizeProtocol(protocol string) string {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "ws", "websocket":
+		return "ws"
+	case "tcp":
+		return "tcp"
+	case "grpc":
+		return "grpc"
+	case "quic":
+		return "quic"
+	default:
+		return "sse"
+	}
+}
+
 // Register creates and registers a new Subscriber in the Hub.
 func (h *Hub) Register(tenantID, userID int, username, protocol, rawTopics string) *Subscriber {
+	return h.RegisterWithRole(tenantID, userID, username, "", false, protocol, rawTopics)
+}
+
+// RegisterWithRole creates and registers a new Subscriber with role metadata.
+func (h *Hub) RegisterWithRole(tenantID, userID int, username, role string, isService bool, protocol, rawTopics string) *Subscriber {
 	topics, _, wildcard := ParseTopics(rawTopics)
 	id := fmt.Sprintf("sub-%d", h.seq.Add(1))
 	sub := &Subscriber{
@@ -136,23 +171,197 @@ func (h *Hub) Register(tenantID, userID int, username, protocol, rawTopics strin
 		TenantID:    tenantID,
 		UserID:      userID,
 		Username:    username,
-		Protocol:    protocol,
+		Role:        role,
+		IsService:   isService,
+		Protocol:    normalizeProtocol(protocol),
 		Topics:      topics,
 		Wildcard:    wildcard,
 		Ch:          make(chan OutboundEvent, defaultSubscriberBuffer),
 		ConnectedAt: time.Now().UTC(),
+		done:        make(chan struct{}),
 	}
 	h.mu.Lock()
 	h.subs[id] = sub
 	h.mu.Unlock()
+
+	for _, room := range sub.roomTopics() {
+		h.emitPresenceEvent("presence.join", sub, room)
+	}
 	return sub
 }
 
-// Unregister removes a Subscriber from the Hub.
+// Unregister removes a Subscriber from the Hub and emits presence.leave on any room:* topics.
 func (h *Hub) Unregister(id string) {
 	h.mu.Lock()
-	delete(h.subs, id)
+	sub, exists := h.subs[id]
+	if exists {
+		delete(h.subs, id)
+	}
 	h.mu.Unlock()
+
+	if !exists || sub == nil {
+		return
+	}
+	rooms := sub.roomTopics()
+	sub.Close()
+	for _, room := range rooms {
+		h.emitPresenceEvent("presence.leave", sub, room)
+	}
+}
+
+// UpdateTopics mutates a live subscriber's subscribed topics atomically and emits
+// presence.join / presence.leave for any room:* topics added or removed.
+func (h *Hub) UpdateTopics(subID string, add, remove []string) []string {
+	h.mu.RLock()
+	sub := h.subs[subID]
+	h.mu.RUnlock()
+	if sub == nil {
+		return nil
+	}
+
+	var addedRooms, removedRooms []string
+
+	sub.mu.Lock()
+	if sub.Topics == nil {
+		sub.Topics = make(map[string]bool)
+	}
+	for _, raw := range add {
+		for _, part := range strings.Split(raw, ",") {
+			t := strings.TrimSpace(part)
+			if t == "" {
+				continue
+			}
+			if t == "*" {
+				sub.Wildcard = true
+			}
+			if !sub.Topics[t] {
+				sub.Topics[t] = true
+				if isRoomTopic(t) {
+					addedRooms = append(addedRooms, t)
+				}
+			}
+		}
+	}
+	for _, raw := range remove {
+		for _, part := range strings.Split(raw, ",") {
+			t := strings.TrimSpace(part)
+			if t == "" {
+				continue
+			}
+			if t == "*" {
+				sub.Wildcard = false
+			}
+			if sub.Topics[t] {
+				delete(sub.Topics, t)
+				if isRoomTopic(t) {
+					removedRooms = append(removedRooms, t)
+				}
+			}
+		}
+	}
+	current := make([]string, 0, len(sub.Topics))
+	for t := range sub.Topics {
+		current = append(current, t)
+	}
+	sort.Strings(current)
+	sub.mu.Unlock()
+
+	for _, room := range addedRooms {
+		h.emitPresenceEvent("presence.join", sub, room)
+	}
+	for _, room := range removedRooms {
+		h.emitPresenceEvent("presence.leave", sub, room)
+	}
+	return current
+}
+
+// Done returns a channel closed when the subscriber is unregistered or kicked.
+func (s *Subscriber) Done() <-chan struct{} {
+	return s.done
+}
+
+// SetCloser registers an optional connection closer invoked when the subscriber is kicked or closed.
+func (s *Subscriber) SetCloser(fn func()) {
+	s.closeMu.Lock()
+	alreadyClosed := s.closed
+	s.onClose = fn
+	s.closeMu.Unlock()
+	if alreadyClosed && fn != nil {
+		fn()
+	}
+}
+
+// Close marks the subscriber closed, closes Done(), and invokes any registered closer once.
+func (s *Subscriber) Close() {
+	s.closeOnce.Do(func() {
+		s.closeMu.Lock()
+		s.closed = true
+		fn := s.onClose
+		s.closeMu.Unlock()
+		close(s.done)
+		if fn != nil {
+			fn()
+		}
+	})
+}
+
+// TopicsList returns a sorted snapshot of the subscriber's current topics.
+func (s *Subscriber) TopicsList() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	topics := make([]string, 0, len(s.Topics))
+	for t := range s.Topics {
+		topics = append(topics, t)
+	}
+	sort.Strings(topics)
+	return topics
+}
+
+// IsWildcard reports whether the subscriber currently matches all topics.
+func (s *Subscriber) IsWildcard() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Wildcard
+}
+
+// HasTopic reports whether the subscriber matches topic (either directly or via wildcard).
+func (s *Subscriber) HasTopic(topic string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.Wildcard {
+		return true
+	}
+	if topic == "" {
+		topic = "default"
+	}
+	return s.Topics[topic]
+}
+
+func (s *Subscriber) roomTopics() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var rooms []string
+	for t := range s.Topics {
+		if isRoomTopic(t) {
+			rooms = append(rooms, t)
+		}
+	}
+	sort.Strings(rooms)
+	return rooms
+}
+
+func (s *Subscriber) snapshot() SubscriberSnapshot {
+	return SubscriberSnapshot{
+		ID:          s.ID,
+		TenantID:    s.TenantID,
+		UserID:      s.UserID,
+		Username:    s.Username,
+		Protocol:    s.Protocol,
+		Topics:      s.TopicsList(),
+		ConnectedAt: s.ConnectedAt.Format(time.RFC3339),
+		Delivered:   s.Delivered.Load(),
+		Dropped:     s.Dropped.Load(),
+	}
 }
 
 // Matches reports whether sub should receive ev under strict tenant, user, and topic rules.
@@ -163,19 +372,18 @@ func (s *Subscriber) Matches(ev OutboundEvent) bool {
 	if ev.UserID != 0 && ev.UserID != s.UserID {
 		return false
 	}
-	if s.Wildcard {
-		return true
-	}
-	topic := ev.Topic
-	if topic == "" {
-		topic = "default"
-	}
-	return s.Topics[topic]
+	return s.HasTopic(ev.Topic)
 }
 
 // Enqueue performs non-blocking delivery to s.Ch, dropping the oldest buffered item
 // if the subscriber is slow so a stalled client NEVER blocks publishers.
 func (s *Subscriber) Enqueue(ev OutboundEvent) (delivered bool, droppedOldest bool) {
+	select {
+	case <-s.done:
+		return false, false
+	default:
+	}
+
 	select {
 	case s.Ch <- ev:
 		s.Delivered.Add(1)
@@ -241,8 +449,13 @@ func (h *Hub) Snapshot(callerTenantID int, isAdmin bool, redisConfigured, redisC
 	}
 	h.mu.RUnlock()
 
-	sseCount := 0
-	wsCount := 0
+	byProto := map[string]int{
+		"sse":  0,
+		"ws":   0,
+		"tcp":  0,
+		"grpc": 0,
+		"quic": 0,
+	}
 	tenantCount := 0
 	snaps := make([]SubscriberSnapshot, 0, len(all))
 
@@ -250,38 +463,24 @@ func (h *Hub) Snapshot(callerTenantID int, isAdmin bool, redisConfigured, redisC
 		if !isAdmin && s.TenantID != callerTenantID {
 			continue
 		}
-		if s.Protocol == "ws" {
-			wsCount++
-		} else {
-			sseCount++
-		}
+		proto := normalizeProtocol(s.Protocol)
+		byProto[proto]++
 		if s.TenantID == callerTenantID {
 			tenantCount++
 		}
-		topics := make([]string, 0, len(s.Topics))
-		for t := range s.Topics {
-			topics = append(topics, t)
-		}
-		sort.Strings(topics)
-		snaps = append(snaps, SubscriberSnapshot{
-			ID:          s.ID,
-			TenantID:    s.TenantID,
-			UserID:      s.UserID,
-			Username:    s.Username,
-			Protocol:    s.Protocol,
-			Topics:      topics,
-			ConnectedAt: s.ConnectedAt.Format(time.RFC3339),
-			Delivered:   s.Delivered.Load(),
-			Dropped:     s.Dropped.Load(),
-		})
+		snaps = append(snaps, s.snapshot())
 	}
 	sort.Slice(snaps, func(i, j int) bool { return snaps[i].ID < snaps[j].ID })
 
 	return HubStats{
 		NodeID:            h.nodeID,
-		ActiveConnections: sseCount + wsCount,
-		SSEConnections:    sseCount,
-		WSConnections:     wsCount,
+		ActiveConnections: len(snaps),
+		SSEConnections:    byProto["sse"],
+		WSConnections:     byProto["ws"],
+		TCPConnections:    byProto["tcp"],
+		GRPCConnections:   byProto["grpc"],
+		QUICConnections:   byProto["quic"],
+		ByProtocol:        byProto,
 		TenantConnections: tenantCount,
 		PublishedTotal:    h.publishedTotal.Load(),
 		DeliveredTotal:    h.deliveredTotal.Load(),
