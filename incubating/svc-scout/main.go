@@ -66,6 +66,15 @@ type ScoutSource struct {
 	LastError         string        `gorm:"column:last_error" json:"lastError"`
 	LastRunAt         *time.Time    `gorm:"column:last_run_at" json:"lastRunAt,omitempty"`
 	CreatedAt         time.Time     `gorm:"column:created_at" json:"createdAt"`
+
+	// v0.2.0 feed metadata & built-in scheduler
+	TagsJSON        string     `gorm:"column:tags_json" json:"-"`
+	Tags            []string   `gorm:"-" json:"tags"`
+	KeywordsJSON    string     `gorm:"column:keywords_json" json:"-"`
+	Keywords        []string   `gorm:"-" json:"keywords"`
+	Lang            string     `gorm:"column:lang" json:"lang"`
+	IntervalMinutes int        `gorm:"column:interval_minutes" json:"intervalMinutes"`
+	NextRunAt       *time.Time `gorm:"column:next_run_at" json:"nextRunAt,omitempty"`
 }
 
 func (ScoutSource) TableName() string {
@@ -90,6 +99,13 @@ type ScoutItem struct {
 	RagSynced     bool           `gorm:"column:rag_synced" json:"ragSynced"`
 	PublishedAt   string         `gorm:"column:published_at" json:"publishedAt"`
 	CreatedAt     time.Time      `gorm:"column:created_at" json:"createdAt"`
+
+	// v0.2.0 keyword matches (from the source's keywords) & language
+	MatchedKeywordsJSON string   `gorm:"column:matched_keywords_json" json:"-"`
+	MatchedKeywords     []string `gorm:"-" json:"matchedKeywords"`
+	Lang                string   `gorm:"column:lang" json:"lang"`
+	// Tags mirrors the (current) tags of the item's source; filled on listing, not stored per item.
+	Tags []string `gorm:"-" json:"tags"`
 }
 
 func (ScoutItem) TableName() string {
@@ -130,6 +146,8 @@ func hydrateSource(s *ScoutSource) {
 	if s.Kind == "" {
 		s.Kind = "rss"
 	}
+	s.Tags = decodeStringList(s.TagsJSON)
+	s.Keywords = decodeStringList(s.KeywordsJSON)
 }
 
 func hydrateItem(it *ScoutItem) {
@@ -153,6 +171,10 @@ func hydrateItem(it *ScoutItem) {
 		imgs = []string{}
 	}
 	it.Images = imgs
+	it.MatchedKeywords = decodeStringList(it.MatchedKeywordsJSON)
+	if it.Tags == nil {
+		it.Tags = []string{}
+	}
 }
 
 // ── Startup & Database Bootstrap ────────────────────────────────────
@@ -169,6 +191,14 @@ func main() {
 	pfc := pfclient.FromEnv()
 	engine := NewScoutEngine(db, pfc)
 
+	sched := NewScheduler(db, pfc, engine)
+	if schedulerEnabled() {
+		sched.Start()
+		log.Printf("svc-scout built-in scheduler enabled (tick=%s)", sched.tick)
+	} else {
+		log.Println("svc-scout built-in scheduler disabled (SCOUT_SCHEDULER=off)")
+	}
+
 	gin.SetMode(gin.ReleaseMode)
 	srv := &http.Server{Addr: ":8080", Handler: newRouter(db, pfc, engine)}
 	go func() {
@@ -184,7 +214,13 @@ func main() {
 	draining.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	schedDone := make(chan struct{})
+	go func() {
+		sched.Stop(ctx)
+		close(schedDone)
+	}()
 	_ = srv.Shutdown(ctx)
+	<-schedDone
 }
 
 func openDBWithRetry(dsn string) *gorm.DB {
@@ -291,6 +327,11 @@ type sourcePayload struct {
 	RagCollectionID   int64         `json:"ragCollectionId"`
 	ArchiveImages     *bool         `json:"archiveImages"`
 	Enabled           *bool         `json:"enabled"`
+	// v0.2.0: pointers so that PUT only updates fields that were provided
+	Tags            *[]string `json:"tags"`
+	Keywords        *[]string `json:"keywords"`
+	Lang            *string   `json:"lang"`
+	IntervalMinutes *int      `json:"intervalMinutes"`
 }
 
 func validateSourceKind(kind string) (string, error) {
@@ -407,6 +448,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 				"username": claims.Username,
 				"role":     claims.Role,
 				"tenantId": effectiveTenantID(claims),
+				"canWrite": canWrite(claims),
 			},
 		}
 	})
@@ -437,6 +479,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			"role":                    claims.Role,
 			"tenantId":                effectiveTenantID(claims),
 			"svc":                     claims.Svc,
+			"canWrite":                canWrite(claims),
 			"browserWorkerConfigured": engine.browserWorkerURL() != "",
 		})
 	})
@@ -498,18 +541,21 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 		var savedItem *ScoutItem
 		if in.SaveItem {
 			tctx := pform.WithTenantID(c.Request.Context(), tenantID)
-			item, inserted, sErr := engine.persistAndSinkItem(oboCtx, tctx, itemRepo, &ScoutSource{
+			adhocSrc := &ScoutSource{
 				ID:       0,
 				TenantID: tenantID,
 				Name:     "单页即时提取",
-			}, doc)
-			if sErr == nil {
-				if inserted && item != nil {
-					savedItem = item
-				} else if existing, eErr := itemRepo.FirstWhere(tctx, "canonical_url = ?", canonicalizeURLString(doc.CanonicalURL)); eErr == nil && existing != nil {
-					hydrateItem(existing)
-					savedItem = existing
+				Tags:     []string{},
+				Keywords: []string{},
+			}
+			item, outcome, sErr := engine.persistItem(oboCtx, tctx, itemRepo, adhocSrc, doc)
+			if sErr == nil && item != nil {
+				if outcome == persistInserted {
+					engine.publishItemEvents(oboCtx, adhocSrc, []ScoutItem{*item})
+				} else {
+					hydrateItem(item)
 				}
+				savedItem = item
 			}
 		}
 
@@ -556,7 +602,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 	})
 
 	r.POST(mount+"/sources", func(c *gin.Context) {
-		claims, ok := requireAuth(c)
+		claims, ok := requireWriteAuth(c)
 		if !ok {
 			return
 		}
@@ -613,6 +659,38 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			maxItems = 10
 		}
 
+		var tags, keywords []string
+		if in.Tags != nil {
+			tags = *in.Tags
+		}
+		if in.Keywords != nil {
+			keywords = *in.Keywords
+		}
+		tags = normalizeStringList(tags, maxSourceTags)
+		keywords = normalizeStringList(keywords, maxSourceKeywords)
+		lang := ""
+		if in.Lang != nil {
+			l, lErr := normalizeLang(*in.Lang)
+			if lErr != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": lErr.Error()})
+				return
+			}
+			lang = l
+		}
+		interval := 0
+		if in.IntervalMinutes != nil {
+			if iErr := validateIntervalMinutes(*in.IntervalMinutes); iErr != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": iErr.Error()})
+				return
+			}
+			interval = *in.IntervalMinutes
+		}
+		var nextRunAt *time.Time
+		if interval > 0 {
+			dueNow := schedNow(time.Now()) // first scheduled run on the next scheduler tick
+			nextRunAt = &dueNow
+		}
+
 		tenantID := effectiveTenantID(claims)
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		src := ScoutSource{
@@ -632,6 +710,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			Enabled:           enabled,
 			LastStatus:        "idle",
 			CreatedAt:         time.Now().UTC(),
+			TagsJSON:          encodeStringList(tags),
+			KeywordsJSON:      encodeStringList(keywords),
+			Lang:              lang,
+			IntervalMinutes:   interval,
+			NextRunAt:         nextRunAt,
 		}
 		if err := sourceRepo.Create(tctx, &src); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -652,7 +735,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 	})
 
 	r.PUT(mount+"/sources/:id", func(c *gin.Context) {
-		claims, ok := requireAuth(c)
+		claims, ok := requireWriteAuth(c)
 		if !ok {
 			return
 		}
@@ -745,6 +828,34 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 		if in.Enabled != nil {
 			updates["enabled"] = *in.Enabled
 		}
+		if in.Tags != nil {
+			updates["tags_json"] = encodeStringList(normalizeStringList(*in.Tags, maxSourceTags))
+		}
+		if in.Keywords != nil {
+			updates["keywords_json"] = encodeStringList(normalizeStringList(*in.Keywords, maxSourceKeywords))
+		}
+		if in.Lang != nil {
+			l, lErr := normalizeLang(*in.Lang)
+			if lErr != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": lErr.Error()})
+				return
+			}
+			updates["lang"] = l
+		}
+		if in.IntervalMinutes != nil {
+			if iErr := validateIntervalMinutes(*in.IntervalMinutes); iErr != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": iErr.Error()})
+				return
+			}
+			if *in.IntervalMinutes != existing.IntervalMinutes || (*in.IntervalMinutes > 0 && existing.NextRunAt == nil) {
+				updates["interval_minutes"] = *in.IntervalMinutes
+				if *in.IntervalMinutes > 0 {
+					updates["next_run_at"] = schedNow(time.Now())
+				} else {
+					updates["next_run_at"] = nil
+				}
+			}
+		}
 
 		if err := db.WithContext(tctx).
 			Model(&ScoutSource{}).
@@ -759,7 +870,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 	})
 
 	r.DELETE(mount+"/sources/:id", func(c *gin.Context) {
-		claims, ok := requireAuth(c)
+		claims, ok := requireWriteAuth(c)
 		if !ok {
 			return
 		}
@@ -781,7 +892,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 	})
 
 	handleRunSource := func(c *gin.Context, sourceID int64) {
-		claims, ok := requireAuth(c)
+		claims, ok := requireWriteAuth(c)
 		if !ok {
 			return
 		}
@@ -811,7 +922,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			Actor:    actorName(claims),
 			Action:   "scout.source.run",
 			Target:   fmt.Sprintf("source:%d", src.ID),
-			Detail:   fmt.Sprintf("status=%s new=%d skipped=%d", res.Status, res.NewItems, res.SkippedExisting),
+			Detail:   fmt.Sprintf("status=%s new=%d skipped=%d duplicates=%d", res.Status, res.NewItems, res.SkippedExisting, res.SkippedDuplicates),
 		})
 
 		if runErr != nil {
@@ -878,6 +989,40 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			perPage = 100
 		}
 
+		// v0.2.0 incremental cursor: ?sinceId=N returns items with id > N in ascending id order.
+		cursorMode := false
+		var sinceID int64
+		if rawSince := strings.TrimSpace(c.Query("sinceId")); rawSince != "" {
+			v, sErr := strconv.ParseInt(rawSince, 10, 64)
+			if sErr != nil || v < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "sinceId must be a non-negative integer"})
+				return
+			}
+			cursorMode = true
+			sinceID = v
+			page = 1
+		}
+		matchedOnly := queryFlag(c.Query("matched"))
+
+		// v0.2.0: source tags power both the ?tag= filter and the per-item `tags` field.
+		tag := strings.TrimSpace(c.Query("tag"))
+		sourceTags, tErr := loadSourceTags(tctx, sourceRepo)
+		if tErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": tErr.Error()})
+			return
+		}
+		var tagSourceIDs []int64
+		if tag != "" {
+			for id, tags := range sourceTags {
+				if hasTagFold(tags, tag) {
+					tagSourceIDs = append(tagSourceIDs, id)
+				}
+			}
+			if len(tagSourceIDs) == 0 {
+				tagSourceIDs = []int64{-1} // no source carries the tag → empty result
+			}
+		}
+
 		pg, qErr := itemRepo.Paginate(tctx, page, perPage, func(q *gorm.DB) *gorm.DB {
 			if filterSourceID > 0 {
 				q = q.Where("source_id = ?", filterSourceID)
@@ -886,6 +1031,15 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 				like := "%" + strings.ToLower(keyword) + "%"
 				q = q.Where("(LOWER(title) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(markdown) LIKE ?)", like, like, like)
 			}
+			if tag != "" {
+				q = q.Where("source_id IN ?", tagSourceIDs)
+			}
+			if matchedOnly {
+				q = q.Where("matched_keywords_json <> ? AND matched_keywords_json <> ?", "[]", "")
+			}
+			if cursorMode {
+				return q.Where("id > ?", sinceID).Order("id ASC")
+			}
 			return q.Order("id DESC")
 		})
 		if qErr != nil {
@@ -893,19 +1047,32 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			return
 		}
 		for i := range pg.Data {
+			pg.Data[i].Tags = sourceTags[pg.Data[i].SourceID]
 			hydrateItem(&pg.Data[i])
 		}
-		c.JSON(http.StatusOK, gin.H{
+		body := gin.H{
 			"items":    pg.Data,
 			"total":    pg.Total,
 			"page":     pg.CurrentPage,
 			"perPage":  pg.PerPage,
 			"lastPage": pg.LastPage,
-		})
+		}
+		if cursorMode {
+			next := sinceID
+			for i := range pg.Data {
+				if pg.Data[i].ID > next {
+					next = pg.Data[i].ID
+				}
+			}
+			body["sinceId"] = sinceID
+			body["nextSinceId"] = next
+			body["hasMore"] = pg.Total > int64(len(pg.Data))
+		}
+		c.JSON(http.StatusOK, body)
 	})
 
 	r.DELETE(mount+"/items/:id", func(c *gin.Context) {
-		claims, ok := requireAuth(c)
+		claims, ok := requireWriteAuth(c)
 		if !ok {
 			return
 		}
@@ -975,7 +1142,9 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 				if iErr != nil || pg == nil {
 					return []ScoutItem{}, iErr
 				}
+				sourceTags, _ := loadSourceTags(tctx, sourceRepo)
 				for i := range pg.Data {
+					pg.Data[i].Tags = sourceTags[pg.Data[i].SourceID]
 					hydrateItem(&pg.Data[i])
 				}
 				return pg.Data, nil
