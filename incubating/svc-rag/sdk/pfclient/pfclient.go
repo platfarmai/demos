@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +28,32 @@ type ctxKey int
 const (
 	ctxKeyRequestID ctxKey = iota + 1
 	ctxKeyUserToken
+	ctxKeyMeshHop
+	ctxKeyMeshTrace
 )
+
+const (
+	// HeaderMeshHop tracks recursive Agent-to-Agent delegation depth across svc-mesh to prevent infinite loops.
+	HeaderMeshHop = "X-PF-Mesh-Hop"
+	// HeaderMeshTrace correlates multi-agent / multi-tool executions across svc-mesh and svc-audit.
+	HeaderMeshTrace = "X-PF-Mesh-Trace"
+)
+
+// WithMeshHop binds the current Agent Mesh hop depth into ctx for loop-guard propagation.
+func WithMeshHop(ctx context.Context, hop int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxKeyMeshHop, hop)
+}
+
+// WithMeshTrace binds an Agent Mesh correlation trace ID into ctx.
+func WithMeshTrace(ctx context.Context, traceID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxKeyMeshTrace, strings.TrimSpace(traceID))
+}
 
 // WithRequestID attaches X-Request-Id for downstream East-West propagation.
 func WithRequestID(ctx context.Context, requestID string) context.Context {
@@ -248,6 +274,12 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, reqBody any, r
 		if userTok, _ := ctx.Value(ctxKeyUserToken).(string); userTok != "" {
 			req.Header.Set("X-PF-User-Token", userTok)
 		}
+		if hop, ok := ctx.Value(ctxKeyMeshHop).(int); ok && hop > 0 {
+			req.Header.Set(HeaderMeshHop, strconv.Itoa(hop))
+		}
+		if traceID, _ := ctx.Value(ctxKeyMeshTrace).(string); traceID != "" {
+			req.Header.Set(HeaderMeshTrace, traceID)
+		}
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
@@ -408,6 +440,173 @@ type RealtimePushRequest struct {
 
 func (c *Client) RealtimePush(ctx context.Context, in RealtimePushRequest) error {
 	return c.DoJSON(ctx, http.MethodPost, "/api/realtime/publish", in, nil)
+}
+
+// ── Agent Mesh (svc-mesh) Delegation & Governed Tool Execution ──────
+
+type MeshDelegateRequest struct {
+	AgentID    string         `json:"agentId"`
+	Task       string         `json:"task"`
+	Context    map[string]any `json:"context,omitempty"`
+	MaxHops    int            `json:"maxHops,omitempty"`
+	MaxCredits int64          `json:"maxCredits,omitempty"`
+}
+
+type MeshDelegateResult struct {
+	RunID           string `json:"runId"`
+	AgentID         string `json:"agentId"`
+	Status          string `json:"status"` // "succeeded" | "awaiting_approval" | "halted" | "failed"
+	Output          string `json:"output"`
+	HopsUsed        int    `json:"hopsUsed"`
+	CreditsConsumed int64  `json:"creditsConsumed"`
+	ApprovalID      int64  `json:"approvalId,omitempty"`
+}
+
+// MeshDelegate dispatches an autonomous or A2A subtask to a specialist agent registered in svc-mesh.
+func (c *Client) MeshDelegate(ctx context.Context, in MeshDelegateRequest) (*MeshDelegateResult, error) {
+	var out MeshDelegateResult
+	err := c.DoJSON(ctx, http.MethodPost, "/api/mesh/a2a/tasks", in, &out)
+	return &out, err
+}
+
+// MeshCallTool invokes a governed platform MCP tool through svc-mesh (enforcing OBO tenant, scope, and HITL gates).
+func (c *Client) MeshCallTool(ctx context.Context, toolName string, arguments map[string]any) (map[string]any, error) {
+	var out map[string]any
+	err := c.DoJSON(ctx, http.MethodPost, "/api/mesh/tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": arguments,
+	}, &out)
+	return out, err
+}
+
+// ── File Service (svc-file) Presigned Upload & Download Helpers ─────
+
+type FileUploadRequest struct {
+	Filename   string `json:"filename"`
+	Mime       string `json:"mime"`
+	Size       int64  `json:"size"`
+	Visibility string `json:"visibility,omitempty"` // "private" (default) | "public"
+}
+
+type FileUploadTicket struct {
+	FileID      int64  `json:"fileId"`
+	UploadURL   string `json:"uploadUrl"`
+	ExpiresIn   int    `json:"expiresIn"`
+	PublicToken string `json:"publicToken,omitempty"`
+}
+
+type FileMeta struct {
+	ID         int64  `json:"id"`
+	OwnerID    int    `json:"ownerId"`
+	TenantID   int    `json:"tenantId"`
+	Visibility string `json:"visibility"`
+	Filename   string `json:"filename"`
+	Mime       string `json:"mime"`
+	Size       int64  `json:"size"`
+	CreatedAt  string `json:"createdAt"`
+}
+
+type FileDownloadTicket struct {
+	DownloadURL string   `json:"downloadUrl"`
+	ExpiresIn   int      `json:"expiresIn"`
+	File        FileMeta `json:"file"`
+}
+
+func (c *Client) FilePresignUpload(ctx context.Context, in FileUploadRequest) (*FileUploadTicket, error) {
+	var out FileUploadTicket
+	err := c.DoJSON(ctx, http.MethodPost, "/api/file/upload-url", in, &out)
+	return &out, err
+}
+
+func (c *Client) FilePresignDownload(ctx context.Context, fileID int64) (*FileDownloadTicket, error) {
+	var out FileDownloadTicket
+	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/api/file/%d/download-url", fileID), nil, &out)
+	return &out, err
+}
+
+// FileUploadBytes requests a presigned PUT URL from svc-file and uploads data directly to S3/MinIO.
+func (c *Client) FileUploadBytes(ctx context.Context, filename, mime string, data []byte, visibility string) (*FileUploadTicket, error) {
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	ticket, err := c.FilePresignUpload(ctx, FileUploadRequest{
+		Filename:   filename,
+		Mime:       mime,
+		Size:       int64(len(data)),
+		Visibility: visibility,
+	})
+	if err != nil {
+		return nil, err
+	}
+	putReq, err := buildPresignedRequest(ctx, http.MethodPut, ticket.UploadURL, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	putReq.ContentLength = int64(len(data))
+	putReq.Header.Set("Content-Type", mime)
+
+	resp, err := c.httpClient.Do(putReq)
+	if err != nil {
+		return nil, fmt.Errorf("pfclient: presigned PUT failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		return nil, parseAPIError(resp.StatusCode, raw)
+	}
+	return ticket, nil
+}
+
+// FileDownloadBytes resolves a presigned GET URL from svc-file and downloads the object payload.
+func (c *Client) FileDownloadBytes(ctx context.Context, fileID int64, maxBytes int64) ([]byte, *FileMeta, error) {
+	if maxBytes <= 0 {
+		maxBytes = 64 << 20 // 64 MiB default cap
+	}
+	ticket, err := c.FilePresignDownload(ctx, fileID)
+	if err != nil {
+		return nil, nil, err
+	}
+	getReq, err := buildPresignedRequest(ctx, http.MethodGet, ticket.DownloadURL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := c.httpClient.Do(getReq)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pfclient: presigned GET failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		return nil, nil, parseAPIError(resp.StatusCode, raw)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, &ticket.File, nil
+}
+
+// buildPresignedRequest supports optional S3_INTERNAL_ENDPOINT (e.g. http://minio:9000 inside core-net
+// when S3_PUBLIC_ENDPOINT was signed for localhost:19000) while preserving Host for AWS SigV4 validity.
+func buildPresignedRequest(ctx context.Context, method, rawURL string, body io.Reader) (*http.Request, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	origHost := u.Host
+	if internalEndpoint := strings.TrimSpace(os.Getenv("S3_INTERNAL_ENDPOINT")); internalEndpoint != "" {
+		if iu, ierr := url.Parse(internalEndpoint); ierr == nil && iu.Host != "" &&
+			(strings.HasPrefix(origHost, "localhost:") || strings.HasPrefix(origHost, "127.0.0.1:")) {
+			u.Scheme = iu.Scheme
+			u.Host = iu.Host
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
+	if err != nil {
+		return nil, err
+	}
+	req.Host = origHost
+	return req, nil
 }
 
 // ConfigWatch fetches hot configuration entries from svc-config.

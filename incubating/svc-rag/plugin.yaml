@@ -39,6 +39,23 @@ exposes:
 open_api:
   - { route: "POST /api/rag/query", scope: rag.read }
 
+mcp_tools:
+  - name: rag.query
+    desc: 在租户企业知识库中执行 BM25 × 向量混合召回检索并返回精准溯源段落
+    route: POST /api/rag/query
+    scope: rag.read
+    input_schema:
+      type: object
+      required: [collectionId, query]
+      properties:
+        collectionId: { type: integer }
+        query: { type: string }
+        topK: { type: integer }
+  - name: rag.list_collections
+    desc: 列出当前租户可用的企业知识库集合列表
+    route: GET /api/rag/collections
+    scope: rag.read
+
 admin_ui:
   path: /console
   embed: true

@@ -35,10 +35,12 @@ flowchart LR
 
 | 插件 ID | 目录 | 网关挂载 | 技术栈 | 功能简介 |
 | :--- | :--- | :--- | :--- | :--- |
+| **`svc-mesh`** | [`incubating/svc-mesh`](incubating/svc-mesh) | `/api/mesh` | Go + MCP/A2A + `pf-ui` | 零 Sidecar **智能体网格中枢**：自动汇聚全平台 `mcp_tools`、暴露 MCP JSON-RPC 2.0 与 Google A2A 委派协议，内置 OBO 租户隔离、跳数防死循环、预算熔断与高危操作人工审批闸门 |
 | **`svc-pay`** | [`incubating/svc-pay`](incubating/svc-pay) | `/api/pay` | Go + Inertia Vue + `pf-ui` | 多渠道收付退查插件：统一封装 Stripe、PayPal、微信支付 v3、支付宝、易支付与零配置沙箱收银台，支持收款、原路退款、打款转账、主动查单与 OpenAPI 接入 |
 | **`svc-sub`** | [`incubating/svc-sub`](incubating/svc-sub) | `/api/sub` | Go + Inertia Vue + `pf-ui` | SaaS 商业化套餐订阅与卡密核销插件：内置多档套餐权益、周期续订顺延、批量生成促销兑换码（`PF-XXXX-XXXX`）并联动 `svc-pay` 收单与 `svc-billing` 幂等发点 |
 | **`svc-rag`** | [`incubating/svc-rag`](incubating/svc-rag) | `/api/rag` | Go + Inertia Vue + `pf-ui` | 企业多租户知识库与混合检索插件：智能段落切片、双模 Embedding（`svc-ai` + 零依赖本地特征投影）与 BM25 × Vector RRF 混合召回 |
 | **`svc-realtime`** | [`incubating/svc-realtime`](incubating/svc-realtime) | `/api/realtime` | Go + SSE/WebSocket + `pf-ui` | 零依赖实时推送网关插件：浏览器 SSE + RFC 6455 WebSocket 双协议长连接、`Last-Event-ID` 断线补偿回放与 Redis Pub/Sub 跨机广播 |
+| **`svc-io`** | [`incubating/svc-io`](incubating/svc-io) | `/api/io` | Go + Native XLSX/CSV + `pf-ui` | 异步批量导入导出插件：两阶段租约后台队列、零 CGO 原生 `.xlsx`/防乱码 CSV/JSONL 编解码，深度联动 `svc-file` 预签名归档与失败行报告下载 |
 | **`svc-crypto`** | [`incubating/svc-crypto`](incubating/svc-crypto) | `/api/crypto` | Go + WebCrypto + `pf-ui` | 双向接口加密通信与防重放隧道插件：ECDH P-256 / PSK 动态协商、全密文网关代理（隐藏真实 URL 与参数，目标服务零改代码）与平滑密钥轮换 |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | GitHub 仓库提交定时轮询、提交规范检查、Issue 修复周期关联与 AI 中文研发日报/周报 |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | 安防视频监控插件：ONVIF/RTSP 摄像机发现与接入、FFmpeg 录像切片、HLS 实时流、告警与 S3 归档 |
@@ -80,10 +82,12 @@ docker compose up -d --build svc-pay svc-gitpulse
 
 ```text
 incubating/
+  svc-mesh/              零 Sidecar 智能体网格中枢（MCP + Google A2A + 四重护栏 + 人工审批闸门）
   svc-pay/               多渠道通用收付退查插件（Stripe / PayPal / 微信 / 支付宝 / 易支付 / 沙箱）
   svc-sub/               SaaS 商业化套餐订阅、周期权益与批量卡密兑换插件
   svc-rag/               企业多租户知识库、智能切片与 BM25 × Vector 混合检索插件
   svc-realtime/          SSE + RFC 6455 WebSocket 实时推送网关插件（含 Redis 跨机广播）
+  svc-io/                异步批量导入导出中心插件（原生 .xlsx/CSV/JSONL + 联动 svc-file 归档）
   svc-crypto/            双向接口加密通信与防重放全密文隧道插件（ECDH P-256 + AES-256-GCM）
   svc-gitpulse/          研发效能与提交分析插件（孵化中）
   svc-vision/            ONVIF/RTSP 视频监控插件（孵化中）

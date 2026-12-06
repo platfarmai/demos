@@ -53,6 +53,41 @@ open_api:
   - { route: "GET /api/pay/v1/transfers/*",    scope: pay.order.read }
   - { route: "GET /api/pay/v1/summary",        scope: pay.order.read }
 
+mcp_tools:
+  - name: pay.summary
+    desc: 查询当前租户收款、退款与净收入统计汇总
+    route: GET /api/pay/v1/summary
+    scope: pay.order.read
+  - name: pay.create_order
+    desc: 创建多渠道收款单（微信/支付宝/Stripe/PayPal/沙箱）并返回收银台链接
+    route: POST /api/pay/v1/orders
+    scope: pay.order.write
+    input_schema:
+      type: object
+      required: [bizOrderNo, amount, subject]
+      properties:
+        bizOrderNo: { type: string }
+        channel: { type: string }
+        amount: { type: integer }
+        subject: { type: string }
+  - name: pay.refund
+    desc: 对已支付订单发起原路全额或部分退款（资金高危操作，强制触发人工审批闸门）
+    route: POST /api/pay/v1/refunds
+    scope: pay.refund.write
+    approval_required: true
+    input_schema:
+      type: object
+      required: [orderNo, amount, reason]
+      properties:
+        orderNo: { type: string }
+        amount: { type: integer }
+        reason: { type: string }
+  - name: pay.transfer
+    desc: 向指定收款账号发起单笔打款转账（资金高危操作，强制触发人工审批闸门）
+    route: POST /api/pay/v1/transfers
+    scope: pay.transfer.write
+    approval_required: true
+
 admin_ui:
   path: /console
   embed: true

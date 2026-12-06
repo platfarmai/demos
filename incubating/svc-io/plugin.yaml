@@ -1,0 +1,111 @@
+# svc-io — 统一数据与文件 I/O 流水线中心插件 (Source -> Transform/Mask -> Sink)
+# 支持：
+#   1. 原生零 CGO 多格式编解码：OpenXML Excel (.xlsx)、UTF-8 BOM 防公式注入 CSV (.csv)、流式 NDJSON (.jsonl)；
+#   2. 字段级导出动态脱敏 (mask: email / phone / secret) 与导入强类型校验 + 失败行错误报告自动回传 svc-file；
+#   3. 深度联动 svc-file (S3/MinIO)：批量文件异步打包 .zip (archive_zip) 与防 SSRF 远程 URL 离线转存 (fetch_url)；
+#   4. 两阶段租约 (Lease) 异步后台 Worker + svc-realtime 实时推送 + svc-audit 合规审计留痕，严格多租户隔离。
+manifest: v1
+id: svc-io
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/io
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-file:read
+    - svc-file:write
+    - svc-realtime:publish
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理导入导出字段校验模板与查看全租户异步任务 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: io.read, desc: 查询异步导入导出任务进度与获取成品文件下载链接 }
+    - { name: io.write, desc: 提交异步批量导入或数据导出任务 }
+
+open_api:
+  - { route: "POST /api/io/exports", scope: io.write }
+  - { route: "POST /api/io/imports", scope: io.write }
+  - { route: "POST /api/io/archives", scope: io.write }
+  - { route: "POST /api/io/fetch-url", scope: io.write }
+
+mcp_tools:
+  - name: io.create_export
+    desc: 异步导出业务数据（支持字段级动态脱敏）为原生 Excel (.xlsx) 或 CSV 并归档至 svc-file 文件中心
+    route: POST /api/io/exports
+    scope: io.write
+    input_schema:
+      type: object
+      properties:
+        profileCode: { type: string }
+        format: { type: string, enum: [xlsx, csv, jsonl] }
+        sourcePath: { type: string }
+        filename: { type: string }
+  - name: io.create_archive
+    desc: 将多个 svc-file 文件 ID 异步流式打包为单个 .zip 压缩包并归档回 svc-file
+    route: POST /api/io/archives
+    scope: io.write
+    input_schema:
+      type: object
+      required: [fileIds]
+      properties:
+        fileIds: { type: array, items: { type: integer } }
+        archiveName: { type: string }
+  - name: io.fetch_remote_url
+    desc: 异步离线拉取外部公网 URL 资源并安全转存至 svc-file 对象存储（内置防 SSRF 保护）
+    route: POST /api/io/fetch-url
+    scope: io.write
+    input_schema:
+      type: object
+      required: [sourceUrl]
+      properties:
+        sourceUrl: { type: string }
+        filename: { type: string }
+  - name: io.list_tasks
+    desc: 查询当前租户异步导入导出、ZIP 归档与离线拉取任务实时进度与结果文件 ID
+    route: GET /api/io/tasks
+    scope: io.read
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "导入导出"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - IO_DATABASE_URL
+    - DATABASE_URL
+    - GATEWAY_URL
+    - S3_INTERNAL_ENDPOINT
+    - IO_ALLOW_PRIVATE_FETCH
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+
+data:
+  database: pf_svc_io
+
+test:
+  command: /contract-test

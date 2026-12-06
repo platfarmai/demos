@@ -1,0 +1,79 @@
+# svc-mesh — 零 Sidecar 企业级智能体网格与治理中心（MCP Server + Google A2A + 四层安全护栏）
+# 支持：
+#   1. 全平台受控 MCP Streamable HTTP 网关（POST /api/mesh/mcp，零配置汇聚 PF_MCP_CATALOG 与自定义工具）；
+#   2. 标准 Google A2A Agent Card 发现与多智能体任务协同移交（Supervisor -> 专职 Specialist）；
+#   3. 四层安全护栏：最小权限 Scope 校验 + OBO 租户身份透传、防死循环跳数/环路熔断、单次算力预算硬封顶、高危操作人工审批闸门（HITL）；
+#   4. 联动 svc-realtime 实时推送高危审批通知、联动 svc-audit 记录全链路审计与瀑布流调用轨迹。
+manifest: v1
+id: svc-mesh
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/mesh
+  strip_path: false
+  public_routes:
+    - GET /public/agent-card
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-ai:call
+    - svc-ai:cli
+    - svc-rag:rag.read
+    - svc-billing:charge
+    - svc-audit:write
+    - svc-realtime:publish
+    - svc-pay:pay.order.read
+    - svc-pay:pay.order.write
+    - svc-pay:pay.refund.write
+    - svc-sub:sub.read
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理智能体编队、MCP 工具策略与高危操作人工审批 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: mesh.invoke, desc: 调用智能体网格 A2A 任务与受控 MCP 工具 }
+    - { name: mesh.manage, desc: 注册专职智能体与审批高危工具操作 }
+
+open_api:
+  - { route: "POST /api/mesh/mcp", scope: mesh.invoke }
+  - { route: "POST /api/mesh/a2a/tasks", scope: mesh.invoke }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "智能体网格"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - MESH_DATABASE_URL
+    - DATABASE_URL
+    - PF_MCP_CATALOG
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_mesh
+
+test:
+  command: /contract-test

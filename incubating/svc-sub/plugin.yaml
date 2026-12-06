@@ -48,6 +48,21 @@ exposes:
     - { name: sub.read, desc: 查询租户当前套餐权益与配额 }
     - { name: sub.write, desc: 创建订阅订单与兑换卡密 }
 
+mcp_tools:
+  - name: sub.current_entitlement
+    desc: 查询当前租户生效中的商业化套餐等级、到期时间、席位与额度余额
+    route: GET /api/sub/current
+    scope: sub.read
+  - name: sub.redeem_code
+    desc: 为当前租户核销促销兑换码或 VIP 激活卡密
+    route: POST /api/sub/redeem
+    scope: sub.write
+    input_schema:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string }
+
 admin_ui:
   path: /console
   embed: true

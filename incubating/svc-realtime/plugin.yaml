@@ -37,6 +37,21 @@ exposes:
   scopes:
     - { name: publish, desc: 向指定租户、用户或主题实时推送 WebSocket / SSE 事件 }
 
+mcp_tools:
+  - name: realtime.push
+    desc: 向在线前端浏览器实时推送 WebSocket / SSE 通知或任务进度事件
+    route: POST /api/realtime/publish
+    scope: publish
+    input_schema:
+      type: object
+      required: [event, data]
+      properties:
+        tenantId: { type: integer }
+        userId: { type: integer }
+        topic: { type: string }
+        event: { type: string }
+        data: { type: object }
+
 admin_ui:
   path: /console
   embed: true
