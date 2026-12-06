@@ -1,0 +1,57 @@
+# svc-realtime — 多租户实时事件推送中心（SSE + 零依赖 RFC 6455 WebSocket + 可选 Redis Pub/Sub 集群横向广播）
+# 支持：
+#   1. GET /api/realtime/stream — 浏览器原生 EventSource (SSE)，支持 Last-Event-ID / ?sinceId= 断线消息补偿回放与心跳保活；
+#   2. GET /api/realtime/ws — 零第三方依赖 RFC 6455 标准 WebSocket 双向连接（支持 Ping/Pong/Close 帧与低延迟文本帧推送）；
+#   3. POST /api/realtime/publish — 管理员或授权微服务（svc-realtime:publish）按租户、目标用户或主题实时投递事件并持久化账本；
+#   4. 可选 PF_REDIS_URL 零依赖原生 TCP RESP Pub/Sub 跨副本广播总线，未配置或不可达时自动平滑降级为单机内存 Hub。
+manifest: v1
+id: svc-realtime
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/realtime
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+
+limits:
+  rate_per_minute: 2400
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理实时连接监控、查看全租户事件账本与在线广播调试 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: publish, desc: 向指定租户、用户或主题实时推送 WebSocket / SSE 事件 }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "实时推送"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - REALTIME_DATABASE_URL
+    - DATABASE_URL
+    - PF_REDIS_URL
+
+data:
+  database: pf_svc_realtime
+
+test:
+  command: /contract-test

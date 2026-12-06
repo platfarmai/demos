@@ -1,0 +1,71 @@
+# svc-sub — SaaS 商业化套餐阶梯、多租户订阅权益配额与促销卡密核销引擎插件
+# 支持：
+#   1. 多层级 SaaS 商业化套餐配置（月卡/年卡/永久、席位上限、赠送算力/额度、动态权益 JSON）；
+#   2. 租户订阅生命周期管理（下单联动 svc-pay 收单、支付回调/沙箱幂等履约、到期叠加续期、自动回退免费版）；
+#   3. 实时联动 svc-billing 发放套餐与卡密获赠额度（带全局幂等键防并发双发），联动 svc-audit 与 svc-realtime；
+#   4. 批量生成促销/VIP 兑换码（PF-XXXX-XXXX）与多租户防重防超发原子核销。
+manifest: v1
+id: svc-sub
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/sub
+  strip_path: false
+  public_routes:
+    - GET /public/plans
+    - POST /webhook/pay
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-billing:read
+    - svc-billing:topup
+    - svc-billing:charge
+    - svc-pay:write
+    - svc-audit:write
+    - svc-realtime:publish
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理商业化套餐、订单确认与批量制卡核销 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: sub.read, desc: 查询租户当前套餐权益与配额 }
+    - { name: sub.write, desc: 创建订阅订单与兑换卡密 }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "套餐与订阅"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - SUB_DATABASE_URL
+    - DATABASE_URL
+    - SUB_WEBHOOK_SECRET
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_sub
+
+test:
+  command: /contract-test

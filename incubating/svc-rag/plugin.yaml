@@ -1,0 +1,66 @@
+# svc-rag — 多租户知识库自动切片、双模向量化与 BM25 × Vector RRF 混合检索插件
+manifest: v1
+id: svc-rag
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/rag
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - "svc-ai:call"
+    - "svc-billing:charge"
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理租户知识库集合、文档切片导入与混合检索配置 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: rag.read, desc: 检索知识库与问答召回 }
+    - { name: rag.write, desc: 管理知识库集合与导入切片 }
+
+open_api:
+  - { route: "POST /api/rag/query", scope: rag.read }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "知识库 RAG"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - RAG_DATABASE_URL
+    - DATABASE_URL
+    - EMBEDDING_MODE
+    - EMBEDDING_BASE_URL
+    - EMBEDDING_API_KEY
+    - EMBEDDING_MODEL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_rag
+
+test:
+  command: /contract-test
