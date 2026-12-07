@@ -6,7 +6,7 @@
 #   4. DeFAI 智能体原生就绪：向 svc-mesh 暴露 4 个标准 MCP 工具，对构建交易与锁单交割强制启用 HITL 人工审批闸门。
 manifest: v1
 id: svc-dex
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 
@@ -26,10 +26,9 @@ auth:
 
 permissions:
   needs_identity: true
-  calls:
-    - svc-chain:chain.read
-    - svc-audit:write
   optional_calls:
+    - svc-audit:write
+    - svc-chain:chain.read
     - svc-realtime:publish
 
 limits:

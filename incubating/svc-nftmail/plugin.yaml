@@ -6,7 +6,7 @@
 #   4. 深度联动 svc-realtime 实时推送新信件通知、svc-audit 合规留痕与 svc-mesh 受控 MCP 工具集（发信开启 HITL 人工审批护栏）。
 manifest: v1
 id: svc-nftmail
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 
@@ -27,14 +27,14 @@ auth:
 permissions:
   needs_identity: true
   calls:
-    - svc-chain:chain.read
     - svc-billing:charge
     - svc-billing:topup
     - svc-billing:hold
     - svc-file:write
     - svc-file:read
-    - svc-audit:write
   optional_calls:
+    - svc-chain:chain.read
+    - svc-audit:write
     - svc-realtime:publish
 
 limits:

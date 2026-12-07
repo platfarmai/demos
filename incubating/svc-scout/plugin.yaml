@@ -6,7 +6,7 @@
 #   4. 生态闭环联动：一键自动同步 svc-rag 混合检索知识库、svc-io 远程图片归档、svc-realtime 实时状态推送与 svc-audit 合规审计。
 manifest: v1
 id: svc-scout
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 
@@ -24,9 +24,8 @@ auth:
 
 permissions:
   needs_identity: true
-  calls:
-    - svc-audit:write
   optional_calls:
+    - svc-audit:write
     - svc-rag:rag.write
     - svc-io:io.write
     - svc-ai:call
