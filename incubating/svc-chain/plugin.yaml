@@ -118,7 +118,6 @@ runtime:
     - GATEWAY_URL
     - PF_CLIENT_ID
     - PF_CLIENT_SECRET
-    - PF_OUTBOUND_PROXY
     - CHAIN_ALLOW_LOCAL_RPC
 
 data:

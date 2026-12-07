@@ -63,6 +63,7 @@ func main() {
 	if err := pform.MigrateSQL(db, migrationsFS, "migrations"); err != nil {
 		log.Fatalf("migrate relay db: %v", err)
 	}
+	seedDefaultLiveChatChannels(db)
 
 	pfc := pfclient.FromEnv()
 	srvObj := newServer(db, pfc)

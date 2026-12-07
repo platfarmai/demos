@@ -131,7 +131,6 @@ runtime:
     - GATEWAY_URL
     - PF_CLIENT_ID
     - PF_CLIENT_SECRET
-    - PF_OUTBOUND_PROXY
 
 data:
   database: pf_svc_connect

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +19,34 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// seedDefaultLiveChatChannels optionally creates comma-separated livechat channels declared in
+// RELAY_DEFAULT_LIVECHAT_CHANNEL (e.g. "web_support" or "fc-livechat") under tenant 1 on startup.
+func seedDefaultLiveChatChannels(db *gorm.DB) {
+	raw := strings.TrimSpace(os.Getenv("RELAY_DEFAULT_LIVECHAT_CHANNEL"))
+	if raw == "" {
+		return
+	}
+	for _, part := range strings.Split(raw, ",") {
+		code, err := NormalizeChannelCode(part)
+		if err != nil || code == "" {
+			continue
+		}
+		row := RelayChannel{
+			TenantID:    1,
+			ChannelCode: code,
+			Name:        "Web LiveChat (" + code + ")",
+			Kind:        KindLiveChat,
+			Enabled:     true,
+		}
+		_ = db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "channel_code"}},
+			DoNothing: true,
+		}).Create(&row).Error
+	}
+}
 
 const liveChatTokenTTL = 7 * 24 * time.Hour
 
@@ -362,7 +390,10 @@ const liveChatWidgetJS = `(function () {
   })();
 
   var channelCode = (script && script.getAttribute("data-channel")) || "livechat";
-  var title = (script && script.getAttribute("data-title")) || "在线客服";
+  var title = (script && script.getAttribute("data-title")) || "Live Support";
+  var greeting = (script && script.getAttribute("data-greeting")) || "Hi! How can we help you today?";
+  var placeholder = (script && script.getAttribute("data-placeholder")) || "Type a message...";
+  var sendLabel = (script && script.getAttribute("data-send")) || "Send";
   var accent = (script && script.getAttribute("data-color")) || "#2563eb";
   var visitorName = (script && script.getAttribute("data-visitor-name")) || "";
   var tenantId = (script && script.getAttribute("data-tenant-id")) || "";
@@ -390,10 +421,14 @@ const liveChatWidgetJS = `(function () {
   document.body.appendChild(host);
   var root = host.attachShadow ? host.attachShadow({ mode: "open" }) : host;
 
+  var hasBuybar = document.body && document.body.classList && document.body.classList.contains("has-buybar");
+  var mobileBottom = hasBuybar ? "86px" : "20px";
+  var mobileBoxBottom = hasBuybar ? "150px" : "86px";
   var style = document.createElement("style");
   style.textContent = [
     ".pf-lc-btn{position:fixed;right:20px;bottom:20px;z-index:2147483000;width:54px;height:54px;border-radius:50%;border:none;cursor:pointer;background:" + accent + ";color:#fff;font-size:22px;box-shadow:0 8px 24px rgba(15,23,42,.24);display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif}",
     ".pf-lc-box{position:fixed;right:20px;bottom:86px;z-index:2147483000;width:340px;max-width:calc(100vw - 32px);height:460px;max-height:calc(100vh - 110px);background:#fff;border-radius:14px;box-shadow:0 16px 40px rgba(15,23,42,.22);border:1px solid #e2e8f0;display:none;flex-direction:column;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;color:#0f172a}",
+    "@media(max-width:900px){.pf-lc-btn{right:14px;bottom:" + mobileBottom + ";width:48px;height:48px;font-size:20px}.pf-lc-box{right:14px;bottom:" + mobileBoxBottom + ";max-height:calc(100vh - 180px)}}",
     ".pf-lc-box.open{display:flex}",
     ".pf-lc-hdr{background:" + accent + ";color:#fff;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:14px}",
     ".pf-lc-close{background:transparent;border:none;color:#fff;font-size:18px;cursor:pointer;line-height:1}",
@@ -418,9 +453,12 @@ const liveChatWidgetJS = `(function () {
   var box = document.createElement("div");
   box.className = "pf-lc-box";
   box.innerHTML = '<div class="pf-lc-hdr"><span class="pf-lc-title"></span><button class="pf-lc-close" type="button">&times;</button></div>' +
-    '<div class="pf-lc-list"><div class="pf-lc-empty">您好，有什么可以帮您？</div></div>' +
-    '<form class="pf-lc-form"><input class="pf-lc-input" placeholder="输入消息..." /><button class="pf-lc-send" type="submit">发送</button></form>';
+    '<div class="pf-lc-list"><div class="pf-lc-empty"></div></div>' +
+    '<form class="pf-lc-form"><input class="pf-lc-input" /><button class="pf-lc-send" type="submit"></button></form>';
   box.querySelector(".pf-lc-title").textContent = title;
+  box.querySelector(".pf-lc-empty").textContent = greeting;
+  box.querySelector(".pf-lc-input").setAttribute("placeholder", placeholder);
+  box.querySelector(".pf-lc-send").textContent = sendLabel;
 
   root.appendChild(btn);
   root.appendChild(box);
@@ -435,7 +473,7 @@ const liveChatWidgetJS = `(function () {
     if (!state.messages.length) {
       var empty = document.createElement("div");
       empty.className = "pf-lc-empty";
-      empty.textContent = "您好，请输入消息开始对话";
+      empty.textContent = greeting;
       listEl.appendChild(empty);
       return;
     }
@@ -524,6 +562,16 @@ const liveChatWidgetJS = `(function () {
 
   btn.addEventListener("click", function () { toggleOpen(); });
   closeEl.addEventListener("click", function () { toggleOpen(false); });
+  window.PFRelayLiveChat = { open: function () { toggleOpen(true); }, close: function () { toggleOpen(false); }, toggle: function () { toggleOpen(); } };
+  document.addEventListener("click", function (e) {
+    if (e.target && e.target.closest && e.target.closest("[data-open-livechat]")) {
+      e.preventDefault();
+      toggleOpen(true);
+    }
+  });
+  if (window.location.search.indexOf("fun=LiveChatOpen") !== -1) {
+    setTimeout(function () { toggleOpen(true); }, 300);
+  }
   formEl.addEventListener("submit", function (e) {
     e.preventDefault();
     var txt = (inputEl.value || "").trim();
