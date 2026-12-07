@@ -1,0 +1,9 @@
+.git
+.gitignore
+web/node_modules
+web/dist
+*.exe
+*.test
+*.out
+.DS_Store
+!plugin.yaml

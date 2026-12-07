@@ -1,0 +1,120 @@
+# svc-affiliate — 推广裂变与分佣邀请中心 (Affiliate & Referral Commission Hub)
+# 核心定位：
+#   1. 多租户推广分佣引擎：支持邀请点击归因 (?ref=<code>)、注册绑定奖励、首单额外奖励与订单比例分佣 (bps)；
+#   2. 零明文 PII 防刷风控：自邀拦截、单用户唯一绑定、客户端 IP + 租户盐 SHA-256 哈希 24h 注册限流熔断；
+#   3. 冷静期与退款追回：支持 0 小时即时结算或 N 小时冷静期冻结 (cooldown_hours)，退款自动追回未结算佣金 (clawed_back)；
+#   4. 松耦合生态协同：金币通过底座 svc-billing (BillingTopup) 幂等入账，抽奖券通过 svc-lottery (/api/lottery/tickets/grant) 幂等发放（未安装 svc-lottery 时自动优雅降级）。
+manifest: v1
+id: svc-affiliate
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/affiliate
+  strip_path: false
+  public_routes:
+    - GET /console/*
+    - POST /public/click
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  optional_calls:
+    - svc-billing:topup
+    - svc-lottery:lottery.grant
+    - svc-audit:write
+    - svc-notify:send
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理当前租户推广分佣计划、推广员状态、风控阈值及手动结算与追回奖励 }
+    - { name: promoter, desc: 自助获取专属邀请码、查看个人推广点击、受邀转化与佣金奖励流水 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: affiliate.read, desc: 查询推广分佣规则、推广员数据、邀请归因与奖励结算流水 }
+    - { name: affiliate.bind, desc: 绑定新注册受邀用户与推广邀请码归因关系 }
+    - { name: affiliate.write, desc: 上报订单支付分佣转化、订单退款追回与触发到期奖励结算 }
+    - { name: affiliate.admin, desc: 配置当前租户推广分佣计划参数与管控推广员状态 }
+
+open_api:
+  - { route: "GET /api/affiliate/program", scope: affiliate.read }
+  - { route: "POST /api/affiliate/bind", scope: affiliate.bind }
+  - { route: "POST /api/affiliate/conversions/order", scope: affiliate.write }
+  - { route: "POST /api/affiliate/conversions/refund", scope: affiliate.write }
+  - { route: "GET /api/affiliate/promoters", scope: affiliate.read }
+  - { route: "GET /api/affiliate/rewards", scope: affiliate.read }
+
+mcp_tools:
+  - name: affiliate.get_program
+    desc: 查询当前租户的推广裂变与分佣计划配置（注册奖励金币/抽奖次数、首单奖励、订单分佣比例 bps、冷静期与 IP 防刷上限）
+    route: GET /api/affiliate/program
+    scope: affiliate.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties: {}
+  - name: affiliate.record_order
+    desc: 上报已支付订单并计算推广分佣与首单奖励（支持幂等 order_no，按冷静期即时结算或进入待结算队列）
+    route: POST /api/affiliate/conversions/order
+    scope: affiliate.write
+    approval_required: true
+    input_schema:
+      type: object
+      required: [order_no, buyer_user_id, amount_micros]
+      properties:
+        order_no: { type: string, description: "业务订单号（租户内幂等键 order:<order_no>）" }
+        buyer_user_id: { type: integer, description: "下单买家用户 ID" }
+        ref_code: { type: string, description: "可选直传邀请码（买家尚未绑定推荐关系时首单补绑）" }
+        amount_micros: { type: integer, description: "订单实付金额微单位（1.00 = 1000000）" }
+        currency: { type: string, description: "3 位大写币种（默认 USD）" }
+  - name: affiliate.list_rewards
+    desc: 查询当前租户下的推广注册奖励与订单分佣结算流水（支持按状态、触发类型与推广员筛选）
+    route: GET /api/affiliate/rewards
+    scope: affiliate.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        status: { type: string, enum: [pending, settled, clawed_back, rejected_fraud], description: "按结算状态筛选" }
+        trigger_type: { type: string, enum: [signup, order], description: "按奖励触发类型筛选" }
+        promoter_user_id: { type: integer, description: "按推广员用户 ID 筛选" }
+        limit: { type: integer, description: "单页条数（默认 50，最大 200）" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "推广裂变与分佣"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - AFFILIATE_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - AFFILIATE_IP_HASH_SALT
+    - AFFILIATE_WORKER_INTERVAL
+
+data:
+  database: pf_svc_affiliate
+  schema: svc_affiliate
+
+test:
+  command: /contract-test

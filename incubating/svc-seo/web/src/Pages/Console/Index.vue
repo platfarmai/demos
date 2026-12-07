@@ -7,6 +7,7 @@ const props = defineProps({
   capabilities: { type: Object, default: () => ({}) },
   sites: { type: Array, default: () => [] },
   deliveries: { type: Array, default: () => [] },
+  sessions: { type: Array, default: () => [] },
 });
 
 const tab = ref("sites");
@@ -25,6 +26,24 @@ watch(
     deliveryList.value = [...(val || [])];
   }
 );
+
+const sessionList = ref([...(props.sessions || [])]);
+watch(
+  () => props.sessions,
+  (val) => {
+    sessionList.value = [...(val || [])];
+  }
+);
+
+const sessionFilter = reactive({
+  siteKey: "",
+  clickSrc: "",
+  converted: "",
+});
+const activeSessionId = ref("");
+const activeSessionDetail = ref(null);
+const activeAnalysis = ref(null);
+const analyzingSessionId = ref("");
 
 const siteForm = reactive({
   siteKey: "",
@@ -119,7 +138,7 @@ function flashOk(msg) {
 }
 
 function reloadAll() {
-  router.reload({ only: ["capabilities", "sites", "deliveries"] });
+  router.reload({ only: ["capabilities", "sites", "deliveries", "sessions"] });
 }
 
 function resetSiteForm() {
@@ -460,6 +479,146 @@ async function retrySingle(d) {
   }
 }
 
+async function fetchSessions() {
+  busy.value = true;
+  errorMsg.value = "";
+  try {
+    const q = new URLSearchParams();
+    if (sessionFilter.siteKey) q.set("site_key", sessionFilter.siteKey);
+    if (sessionFilter.clickSrc) q.set("click_src", sessionFilter.clickSrc);
+    if (sessionFilter.converted) q.set("converted", sessionFilter.converted);
+    q.set("limit", "50");
+    const res = await fetch(`/api/seo/sessions?${q.toString()}`, {
+      credentials: "same-origin",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    sessionList.value = data.sessions || [];
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function openSessionTimeline(sess) {
+  if (activeSessionId.value === sess.session_id && activeSessionDetail.value) {
+    activeSessionId.value = "";
+    activeSessionDetail.value = null;
+    activeAnalysis.value = null;
+    return;
+  }
+  busy.value = true;
+  errorMsg.value = "";
+  try {
+    const q = sess.site_key ? `?site_key=${encodeURIComponent(sess.site_key)}` : "";
+    const res = await fetch(`/api/seo/sessions/${encodeURIComponent(sess.session_id)}${q}`, {
+      credentials: "same-origin",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    activeSessionId.value = sess.session_id;
+    activeSessionDetail.value = data;
+    if (activeAnalysis.value?.session_id !== sess.session_id) {
+      activeAnalysis.value = null;
+    }
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function analyzeSession(sess) {
+  analyzingSessionId.value = sess.session_id;
+  errorMsg.value = "";
+  try {
+    if (activeSessionId.value !== sess.session_id || !activeSessionDetail.value) {
+      const q = sess.site_key ? `?site_key=${encodeURIComponent(sess.site_key)}` : "";
+      const tlRes = await fetch(`/api/seo/sessions/${encodeURIComponent(sess.session_id)}${q}`, {
+        credentials: "same-origin",
+      });
+      if (tlRes.ok) {
+        activeSessionDetail.value = await tlRes.json();
+        activeSessionId.value = sess.session_id;
+      }
+    }
+    const res = await fetch(`/api/seo/sessions/${encodeURIComponent(sess.session_id)}/analyze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ site_key: sess.site_key }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    activeSessionId.value = sess.session_id;
+    activeAnalysis.value = data;
+    flashOk(`已完成会话 ${sess.session_id} 诊断（引擎：${data.source === "ai" ? "svc-ai 大模型" : "内置启发式规则"}）`);
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    analyzingSessionId.value = "";
+  }
+}
+
+function formatDwell(ms) {
+  const n = Number(ms) || 0;
+  if (n <= 0) return "0s";
+  if (n < 1000) return `${n}ms`;
+  return `${(n / 1000).toFixed(1)}s`;
+}
+
+function formatTime(ms) {
+  if (!ms) return "-";
+  try {
+    return new Date(ms).toLocaleTimeString();
+  } catch {
+    return String(ms);
+  }
+}
+
+function stageLabel(st) {
+  switch (st) {
+    case "converted":
+      return "已成交";
+    case "checkout_abandon":
+      return "结账犹豫弃单";
+    case "cart_abandon":
+      return "加购未结账";
+    case "browsed":
+      return "浏览离开";
+    case "bounced":
+      return "首屏秒跳";
+    default:
+      return st || "-";
+  }
+}
+
+function stageTone(st) {
+  switch (st) {
+    case "converted":
+      return "ok";
+    case "checkout_abandon":
+    case "cart_abandon":
+      return "warn";
+    case "bounced":
+      return "danger";
+    default:
+      return "default";
+  }
+}
+
+function compactStepProps(p) {
+  if (!p || typeof p !== "object") return "";
+  const skip = new Set(["step_seq", "enter_ts", "dwell_ms", "dwell_ms_since_enter", "scroll_pct", "max_scroll", "from_path", "path"]);
+  const pairs = [];
+  for (const [k, v] of Object.entries(p)) {
+    if (skip.has(k) || v === "" || v === null || v === undefined) continue;
+    pairs.push(`${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
+  }
+  return pairs.join(" · ");
+}
+
 async function copyText(txt, label = "内容") {
   try {
     await navigator.clipboard.writeText(txt);
@@ -604,6 +763,16 @@ function enabledChannelsSummary(s) {
           "
         >
           3. 投递队列与重试记录 ({{ deliveryList.length }})
+        </pf-button>
+        <pf-button
+          :variant="tab === 'sessions' ? 'primary' : 'default'"
+          size="sm"
+          @click="
+            tab = 'sessions';
+            fetchSessions();
+          "
+        >
+          4. 单客轨迹与 AI 复盘 ({{ sessionList.length }})
         </pf-button>
       </div>
 
@@ -1056,7 +1225,7 @@ function enabledChannelsSummary(s) {
       </div>
 
       <!-- TAB 3: Delivery Queue & Retry Logs -->
-      <div v-else class="pf-card">
+      <div v-else-if="tab === 'deliveries'" class="pf-card">
         <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
           <h3 class="m-0 text-[15px] font-semibold">投递队列与重试诊断记录</h3>
           <div class="flex items-center gap-2 flex-wrap">
@@ -1134,6 +1303,195 @@ function enabledChannelsSummary(s) {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <!-- TAB 4: Single-Customer Step-by-Step Journey & AI Diagnosis -->
+      <div v-else class="flex flex-col gap-4">
+        <div class="pf-card">
+          <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+            <div>
+              <h3 class="m-0 text-[15px] font-semibold">单客访问步序、真实活跃停留时长与 AI 转化复盘</h3>
+              <div class="pf-muted text-[12px] mt-0.5">
+                自动剔除切后台挂起时长，精准还原每位访客从落地页到成交/流失的每一步停留秒数与犹豫卡点
+              </div>
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <select v-model="sessionFilter.siteKey" class="text-[13px] px-2 py-1 rounded border" @change="fetchSessions">
+                <option value="">全部站点</option>
+                <option v-for="s in sites" :key="s.siteKey" :value="s.siteKey">{{ s.siteKey }}</option>
+              </select>
+              <select v-model="sessionFilter.clickSrc" class="text-[13px] px-2 py-1 rounded border" @change="fetchSessions">
+                <option value="">全部流量来源</option>
+                <option value="paid">全部付费广告点击</option>
+                <option value="gclid">Google Ads (gclid)</option>
+                <option value="msclkid">Bing Ads (msclkid)</option>
+                <option value="fbclid">Meta Ads (fbclid)</option>
+                <option value="organic">自然 / 直接流量</option>
+              </select>
+              <select v-model="sessionFilter.converted" class="text-[13px] px-2 py-1 rounded border" @change="fetchSessions">
+                <option value="">全部转化状态</option>
+                <option value="true">已成交会话</option>
+                <option value="false">未成交 / 流失会话</option>
+              </select>
+              <pf-button size="sm" @click="fetchSessions" :disabled="busy">刷新轨迹</pf-button>
+            </div>
+          </div>
+
+          <table class="pf-table">
+            <thead>
+              <tr>
+                <th>会话 / 访客</th>
+                <th>站点 & 归因来源</th>
+                <th>落地页 → 退出页</th>
+                <th>步数 / 活跃停留 / 滚动</th>
+                <th>阶段与成交</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="!sessionList.length">
+                <td colspan="6" class="pf-muted text-center">
+                  暂无客户访问轨迹（接入 init.js 或上报转化后实时呈现）
+                </td>
+              </tr>
+              <tr v-for="sess in sessionList" :key="`${sess.site_key}:${sess.session_id}`">
+                <td class="text-[12px]">
+                  <div><strong><code>{{ sess.session_id }}</code></strong></div>
+                  <div class="pf-muted">
+                    访客 <code>{{ sess.visitor_id || "-" }}</code> · {{ formatTime(sess.last_seen_ms) }}
+                  </div>
+                </td>
+                <td class="text-[12px]">
+                  <div><strong><code>{{ sess.site_key }}</code></strong></div>
+                  <div class="flex flex-wrap gap-1 mt-0.5">
+                    <pf-badge v-if="sess.click_src" tone="ok">{{ sess.click_src }}</pf-badge>
+                    <pf-badge v-else>自然流量</pf-badge>
+                    <span v-if="sess.utm_source || sess.utm_campaign" class="pf-muted">
+                      {{ sess.utm_source || "-" }}/{{ sess.utm_campaign || "-" }}
+                    </span>
+                  </div>
+                </td>
+                <td class="text-[12px]">
+                  <div><code>{{ sess.entry_path || "/" }}</code></div>
+                  <div class="pf-muted">→ <code>{{ sess.exit_path || "/" }}</code></div>
+                </td>
+                <td class="text-[12.5px]">
+                  <strong>{{ sess.steps_count }} 步</strong> ·
+                  <span class="font-semibold">{{ formatDwell(sess.total_dwell_ms) }}</span> ·
+                  <span class="pf-muted">滚动 {{ sess.max_scroll_pct || 0 }}%</span>
+                  <pf-badge v-if="sess.has_error" tone="danger" class="ml-1">报错</pf-badge>
+                </td>
+                <td class="text-[12px]">
+                  <pf-badge :tone="stageTone(sess.stage)">{{ stageLabel(sess.stage) }}</pf-badge>
+                  <div v-if="sess.converted" class="text-emerald-600 font-semibold mt-0.5">
+                    {{ sess.currency || "USD" }} {{ Number(sess.revenue || 0).toFixed(2) }}
+                    <span v-if="sess.order_no" class="pf-muted font-normal">({{ sess.order_no }})</span>
+                  </div>
+                </td>
+                <td>
+                  <div class="flex flex-wrap gap-1.5">
+                    <pf-button size="sm" @click="openSessionTimeline(sess)" :disabled="busy">
+                      {{ activeSessionId === sess.session_id ? "收起轨迹" : "展开轨迹" }}
+                    </pf-button>
+                    <pf-button
+                      size="sm"
+                      variant="primary"
+                      :disabled="analyzingSessionId === sess.session_id"
+                      @click="analyzeSession(sess)"
+                    >
+                      {{ analyzingSessionId === sess.session_id ? "诊断中..." : "AI 诊断总结" }}
+                    </pf-button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Expanded Single-Customer Timeline & AI Diagnosis Panel -->
+        <div v-if="activeSessionId && activeSessionDetail" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="pf-card">
+            <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+              <h3 class="m-0 text-[15px] font-semibold">
+                单客步序与停留时间轴：<code>{{ activeSessionId }}</code>
+              </h3>
+              <pf-badge :tone="stageTone(activeSessionDetail.summary?.stage)">
+                总活跃停留 {{ formatDwell(activeSessionDetail.summary?.total_dwell_ms) }}
+              </pf-badge>
+            </div>
+            <table class="pf-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>动作事件</th>
+                  <th>页面路径 & 属性</th>
+                  <th>活跃停留 / 滚动</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="step in activeSessionDetail.timeline || []" :key="step.step_no">
+                  <td><code>#{{ step.step_no }}</code></td>
+                  <td>
+                    <pf-badge :tone="step.event === 'purchase' ? 'ok' : step.event.includes('error') ? 'danger' : 'default'">
+                      {{ step.event }}
+                    </pf-badge>
+                    <div class="pf-muted text-[11px] mt-0.5">{{ formatTime(step.occurred_ms) }}</div>
+                  </td>
+                  <td class="text-[12px]">
+                    <div><code>{{ step.path }}</code></div>
+                    <div v-if="step.from_path" class="pf-muted text-[11px]">来自 <code>{{ step.from_path }}</code></div>
+                    <div v-if="step.order_no || step.value" class="text-emerald-600 font-semibold">
+                      <span v-if="step.order_no">{{ step.order_no }} · </span>
+                      <span v-if="step.value">{{ step.currency || "USD" }} {{ step.value }}</span>
+                    </div>
+                    <div v-if="compactStepProps(step.props)" class="pf-muted text-[11px]">
+                      {{ compactStepProps(step.props) }}
+                    </div>
+                  </td>
+                  <td class="text-[12px]">
+                    <div v-if="step.dwell_ms > 0">
+                      <strong>{{ formatDwell(step.dwell_ms) }}</strong>
+                    </div>
+                    <div v-else-if="step.dwell_ms_since_enter > 0" class="pf-muted">
+                      进页后 +{{ formatDwell(step.dwell_ms_since_enter) }}
+                    </div>
+                    <div v-else class="pf-muted">-</div>
+                    <div v-if="step.scroll_pct > 0" class="pf-muted text-[11px]">滚动 {{ step.scroll_pct }}%</div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="pf-card">
+            <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h3 class="m-0 text-[15px] font-semibold">AI 转化 / 流失复盘诊断</h3>
+                <pf-badge v-if="activeAnalysis" :tone="activeAnalysis.source === 'ai' ? 'ok' : 'warn'">
+                  {{ activeAnalysis.source === "ai" ? `svc-ai (${activeAnalysis.model})` : "启发式 CRO 引擎" }}
+                </pf-badge>
+              </div>
+              <pf-button
+                size="sm"
+                variant="primary"
+                :disabled="analyzingSessionId === activeSessionId"
+                @click="analyzeSession(activeSessionDetail.summary)"
+              >
+                {{ analyzingSessionId === activeSessionId ? "生成中..." : "重新生成诊断" }}
+              </pf-button>
+            </div>
+
+            <div v-if="!activeAnalysis" class="pf-muted text-[13px] py-6 text-center">
+              点击「AI 诊断总结」即可结合广告来源、每一步停留时长与异常信号生成单客深度复盘报告
+            </div>
+            <div v-else>
+              <div v-if="activeAnalysis.signals?.length" class="flex flex-wrap gap-1.5 mb-3">
+                <pf-badge v-for="sig in activeAnalysis.signals" :key="sig">{{ sig }}</pf-badge>
+              </div>
+              <div class="p-3 rounded bg-black/5 text-[13px] leading-relaxed whitespace-pre-wrap">{{ activeAnalysis.analysis }}</div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </div>

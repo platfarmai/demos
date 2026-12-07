@@ -477,6 +477,7 @@ func (s *server) handlePublicCollect(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.recordSessionStep(c.Request.Context(), site, payload)
 
 	rows, err := s.enqueueConversionDeliveries(c.Request.Context(), site, payload)
 	if err != nil {
@@ -554,6 +555,7 @@ func (s *server) handlePublicIngest(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.recordSessionStep(c.Request.Context(), site, payload)
 	rows, err := s.enqueueConversionDeliveries(c.Request.Context(), site, payload)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to enqueue conversion deliveries"})

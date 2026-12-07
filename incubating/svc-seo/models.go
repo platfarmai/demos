@@ -190,6 +190,37 @@ func (SeoSecretVaultRow) TableName() string {
 	return pform.TableName("seo_secret_vault")
 }
 
+// SEOSessionStep stores a single zero-PII customer step & active foreground dwell record.
+type SEOSessionStep struct {
+	ID          int64         `gorm:"column:id;primaryKey;autoIncrement" json:"id"`
+	TenantID    int           `gorm:"column:tenant_id" json:"tenant_id"`
+	SiteKey     string        `gorm:"column:site_key" json:"site_key"`
+	EventID     string        `gorm:"column:event_id" json:"event_id,omitempty"`
+	SessionID   string        `gorm:"column:session_id" json:"session_id"`
+	VisitorID   string        `gorm:"column:visitor_id" json:"visitor_id"`
+	StepSeq     int64         `gorm:"column:step_seq" json:"step_seq"`
+	Event       string        `gorm:"column:event" json:"event"`
+	Path        string        `gorm:"column:path" json:"path"`
+	FromPath    string        `gorm:"column:from_path" json:"from_path,omitempty"`
+	DwellMS     int64         `gorm:"column:dwell_ms" json:"dwell_ms"`
+	ScrollPct   int64         `gorm:"column:scroll_pct" json:"scroll_pct"`
+	ClickSrc    string        `gorm:"column:click_src" json:"click_src,omitempty"`
+	ClickID     string        `gorm:"column:click_id" json:"click_id,omitempty"`
+	UTMSource   string        `gorm:"column:utm_source" json:"utm_source,omitempty"`
+	UTMMedium   string        `gorm:"column:utm_medium" json:"utm_medium,omitempty"`
+	UTMCampaign string        `gorm:"column:utm_campaign" json:"utm_campaign,omitempty"`
+	OrderNo     string        `gorm:"column:order_no" json:"order_no,omitempty"`
+	Value       float64       `gorm:"column:value" json:"value,omitempty"`
+	Currency    string        `gorm:"column:currency" json:"currency,omitempty"`
+	PropsJSON   pform.RawJSON `gorm:"column:props_json" json:"props"`
+	OccurredMS  int64         `gorm:"column:occurred_ms" json:"occurred_ms"`
+	CreatedAt   time.Time     `gorm:"column:created_at" json:"created_at"`
+}
+
+func (SEOSessionStep) TableName() string {
+	return pform.TableName("seo_session_steps")
+}
+
 // URLDeliveryPayload is stored inside SeoDelivery.PayloadJSON for kind="url".
 type URLDeliveryPayload struct {
 	Action      string   `json:"action"`

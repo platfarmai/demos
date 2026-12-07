@@ -1,0 +1,128 @@
+# svc-lottery — 每日免费抽奖与奖池次数中心
+# 核心架构与松耦合边界：
+#   1. 零重复钱包：所有金币充值与扣费严格委托给底座 svc-billing (BillingTopup / BillingCharge)，本地绝不自建金币余额表；
+#   2. 防超发并发抽奖引擎：crypto/rand 加权随机 + 事务内条件原子扣库存 (remaining_stock > 0)，按「每日免费 -> 额外抽奖券 -> 金币购买」顺序扣减；
+#   3. 跨插件松耦合联动：暴露幂等发放抽奖券接口 (/api/lottery/tickets/grant)，供 svc-affiliate / svc-bounty / svc-reviews 等插件无缝发放奖励次数。
+manifest: v1
+id: svc-lottery
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/lottery
+  strip_path: false
+  public_routes:
+    - GET /console/*
+    - GET /public/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  optional_calls:
+    - svc-billing:topup
+    - svc-billing:charge
+    - svc-sub:sub.write
+    - svc-audit:write
+    - svc-notify:send
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理当前租户抽奖活动、加权奖池与限量库存、发放抽奖券及核销待领取奖品 }
+    - { name: operator, desc: 查看抽奖活动与中奖流水、执行实物或卡券奖品核销 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: lottery.read, desc: 查询抽奖活动、奖池配置、用户剩余抽奖次数与中奖流水 }
+    - { name: lottery.draw, desc: 执行每日免费、抽奖券或金币扣费抽奖 }
+    - { name: lottery.grant, desc: 为指定用户幂等发放额外抽奖券（供推广、悬赏、评价等插件联动调用） }
+    - { name: lottery.admin, desc: 创建/编辑抽奖活动、管理加权奖池与库存及核销实物/卡券奖品 }
+
+open_api:
+  - { route: "GET /api/lottery/campaigns", scope: lottery.read }
+  - { route: "POST /api/lottery/campaigns/*/draw", scope: lottery.draw }
+  - { route: "POST /api/lottery/tickets/grant", scope: lottery.grant }
+  - { route: "GET /api/lottery/draws", scope: lottery.read }
+
+mcp_tools:
+  - name: lottery.list_campaigns
+    desc: 查询当前租户下的抽奖活动列表、每日免费次数、金币单抽定价与奖池库存汇总
+    route: GET /api/lottery/campaigns
+    scope: lottery.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        enabled_only: { type: boolean, description: "是否仅筛选启用中的活动" }
+  - name: lottery.grant_tickets
+    desc: 为指定用户幂等发放额外抽奖券（涉及权益资产发放，强制触发 svc-mesh 人工审批闸门）
+    route: POST /api/lottery/tickets/grant
+    scope: lottery.grant
+    approval_required: true
+    input_schema:
+      type: object
+      required: [user_id, tickets, idempotency_key]
+      properties:
+        campaign_code: { type: string, description: "活动编码（可选，留空默认发放到租户当前主启用活动）" }
+        user_id: { type: string, description: "目标用户 ID" }
+        tickets: { type: integer, description: "发放抽奖券数量（正整数）" }
+        source:
+          type: string
+          enum: [affiliate, bounty, reviews, admin, prize_extra_draw]
+          description: "发放来源标识（默认 admin）"
+        source_ref: { type: string, description: "上游业务关联单号（如悬赏提交 ID、评价 ID）" }
+        idempotency_key: { type: string, description: "租户级严格幂等键（重复调用返回 duplicate=true 而不重复发券）" }
+  - name: lottery.list_draws
+    desc: 查询当前租户下的用户抽奖记录、消耗渠道、中奖类型、兑奖码状态与 svc-billing 同步结果
+    route: GET /api/lottery/draws
+    scope: lottery.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        campaign_code: { type: string, description: "按活动编码筛选" }
+        user_id: { type: string, description: "按用户 ID 筛选" }
+        prize_type:
+          type: string
+          enum: [coins, extra_draw, coupon, item, empty]
+          description: "按奖品类型筛选"
+        fulfillment_status:
+          type: string
+          enum: [fulfilled, pending_claim, none]
+          description: "按履约状态筛选"
+        limit: { type: integer, description: "单页条数（默认 50，最大 200）" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "抽奖与奖池中心"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - LOTTERY_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - LOTTERY_REQUIRE_BILLING
+
+data:
+  database: pf_svc_lottery
+  schema: svc_lottery
+
+test:
+  command: /contract-test

@@ -1,0 +1,148 @@
+# svc-bounty — UGC 视频宣发悬赏与点赞/转发梯度发奖中心
+# 核心定位：
+#   1. 防冒领与防刷单：每位创作者按活动签发唯一加密随机防冒领标签 (#PF-XXXXXX)，并对多平台视频短链/长链归一化提取 canonical_video_key (youtube:<id>/tiktok:<id>/x:<id>/facebook:<id>/instagram:<id>)，数据库级杜绝同一视频跨账号或换链接重复领奖；
+#   2. 严格合规公开元数据自检：通过 pfnet SSRF 安全客户端（可选协同 svc-scout）提取公开 oEmbed / OpenGraph / JSON-LD interactionStatistic (WatchAction/LikeAction/ShareAction) 与标签关键词；遇到 401/403/429 或任何反爬挑战/验证码即刻合规停机转人工截图核验，绝不尝试绕过或破解；
+#   3. 累计里程碑差额发奖：视频随热度增长多次复审时，通过 bounty_tier_payouts 唯一约束仅补发新达标梯度的差额固定金币 (svc-billing:topup) 与抽奖次数 (svc-lottery:lottery.grant)，幂等防重发。
+manifest: v1
+id: svc-bounty
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/bounty
+  strip_path: false
+  public_routes:
+    - GET /console/*
+    - GET /public/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  optional_calls:
+    - svc-billing:topup
+    - svc-lottery:lottery.grant
+    - svc-scout:scout.read
+    - svc-file:read
+    - svc-audit:write
+    - svc-notify:send
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理当前租户视频宣发悬赏活动、里程碑梯度配置、审核投稿与补发奖励 }
+    - { name: reviewer, desc: 巡检与审核创作者宣发视频互动指标并触发里程碑差额发奖 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: bounty.read, desc: 查询视频宣发悬赏活动、投稿进度与里程碑发奖明细 }
+    - { name: bounty.submit, desc: 领取防冒领专属标签、提交宣发视频与触发合规公开元数据自检 }
+    - { name: bounty.review, desc: 审核视频投稿、核定互动数据并触发梯度差额发奖 }
+    - { name: bounty.admin, desc: 创建、编辑、删除与启停视频宣发悬赏活动及奖励梯度 }
+
+open_api:
+  - { route: "GET /api/bounty/campaigns", scope: bounty.read }
+  - { route: "POST /api/bounty/campaigns", scope: bounty.admin }
+  - { route: "GET /api/bounty/submissions", scope: bounty.read }
+  - { route: "POST /api/bounty/submissions", scope: bounty.submit }
+  - { route: "POST /api/bounty/submissions/review", scope: bounty.review }
+
+mcp_tools:
+  - name: bounty.list_campaigns
+    desc: 查询当前租户的视频宣发悬赏活动列表、防冒领标签要求及点赞/转发里程碑奖励梯度
+    route: GET /api/bounty/campaigns
+    scope: bounty.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+          description: "可选按启用状态筛选悬赏活动"
+  - name: bounty.list_submissions
+    desc: 查询当前租户下的创作者宣发视频投稿记录、互动指标来源及累计发放金币与抽奖次数
+    route: GET /api/bounty/submissions
+    scope: bounty.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        campaign_code:
+          type: string
+          description: "按悬赏活动代号筛选"
+        status:
+          type: string
+          enum: [pending_review, approved, rejected]
+          description: "按审核状态筛选"
+        platform:
+          type: string
+          enum: [youtube, tiktok, x, facebook, instagram, other]
+          description: "按视频平台筛选"
+        limit:
+          type: integer
+          description: "单页返回条数（默认 50，最大 200）"
+  - name: bounty.review_submission
+    desc: 审核创作者宣发视频投稿并核定播放/点赞/转发数，自动按里程碑差额幂等发放固定金币（svc-billing）与抽奖次数（svc-lottery）
+    route: POST /api/bounty/submissions/review
+    scope: bounty.review
+    approval_required: true
+    input_schema:
+      type: object
+      required: [sub_no, status]
+      properties:
+        sub_no:
+          type: string
+          description: "投稿单号（如 SUB-20261207-XXXXXXXX）"
+        status:
+          type: string
+          enum: [approved, rejected, pending_review]
+          description: "审核结论（approved 时自动按已达标且未发放的里程碑梯度补发金币与抽奖券）"
+        views_count:
+          type: integer
+          description: "核定播放量"
+        likes_count:
+          type: integer
+          description: "核定点赞数"
+        shares_count:
+          type: integer
+          description: "核定转发/分享数"
+        tag_verified:
+          type: boolean
+          description: "是否已核验防冒领专属标签与必带关键词"
+        reject_reason:
+          type: string
+          description: "驳回原因（status=rejected 时填写）"
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "视频宣发悬赏"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - BOUNTY_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_bounty
+  schema: svc_bounty
+
+test:
+  command: /contract-test

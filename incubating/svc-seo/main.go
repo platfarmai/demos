@@ -45,6 +45,7 @@ type server struct {
 	db               *gorm.DB
 	sites            *pform.TenantRepo[SeoSite]
 	deliveries       *pform.TenantRepo[SeoDelivery]
+	sessionSteps     *pform.TenantRepo[SEOSessionStep]
 	globalSites      *pform.Repo[SeoSite]
 	globalDeliveries *pform.Repo[SeoDelivery]
 	pfc              *pfclient.Client
@@ -163,6 +164,7 @@ func newServer(db *gorm.DB, pfc *pfclient.Client) *server {
 		db:               db,
 		sites:            pform.NewTenantRepo[SeoSite](db),
 		deliveries:       pform.NewTenantRepo[SeoDelivery](db),
+		sessionSteps:     pform.NewTenantRepo[SEOSessionStep](db),
 		globalSites:      pform.NewRepo[SeoSite](db),
 		globalDeliveries: pform.NewRepo[SeoDelivery](db),
 		pfc:              pfc,
@@ -215,6 +217,11 @@ func (s *server) router() *gin.Engine {
 	r.GET(mount+"/deliveries", s.handleListDeliveries)
 	r.POST(mount+"/deliveries/run", s.handleRunDeliveries)
 	r.POST(mount+"/deliveries/:id/retry", s.handleRetryDelivery)
+
+	// Tenant-isolated Single-Customer Journey Timeline, Active Dwell & AI Diagnosis
+	r.GET(mount+"/sessions", s.handleListSessions)
+	r.GET(mount+"/sessions/:sessionId", s.handleGetSessionTimeline)
+	r.POST(mount+"/sessions/:sessionId/analyze", s.handleAnalyzeSession)
 
 	// Embedded Inertia Vue 3 + pf-ui Admin Console (GET /console & GET /console/*)
 	s.inertia.MountConsole(r, s.handleConsole)
@@ -470,6 +477,7 @@ func (s *server) handleMe(c *gin.Context) {
 		"capabilities": gin.H{
 			"config":   s.pfc != nil && s.pfc.IsCapabilityAvailable(c.Request.Context(), "/api/config"),
 			"ads":      s.pfc != nil && s.pfc.IsCapabilityAvailable(c.Request.Context(), "/api/ads"),
+			"ai":       s.pfc != nil && s.pfc.IsCapabilityAvailable(c.Request.Context(), "/api/ai"),
 			"realtime": s.pfc != nil && s.pfc.IsCapabilityAvailable(c.Request.Context(), "/api/realtime"),
 			"audit":    s.pfc != nil && s.pfc.IsCapabilityAvailable(c.Request.Context(), "/api/audit"),
 		},
@@ -1068,6 +1076,9 @@ func (s *server) handleDeleteSite(c *gin.Context) {
 		if err := tx.Where("tenant_id = ? AND site_id = ?", tenantID, site.ID).Delete(&SeoDelivery{}).Error; err != nil {
 			return err
 		}
+		if err := tx.Where("tenant_id = ? AND site_key = ?", tenantID, site.SiteKey).Delete(&SEOSessionStep{}).Error; err != nil {
+			return err
+		}
 		return s.sites.WithTx(tx).Delete(tctx, site.ID)
 	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete site"})
@@ -1159,6 +1170,7 @@ func (s *server) handleReportConversion(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	_ = s.recordSessionStep(c.Request.Context(), site, payload)
 
 	rows, err := s.enqueueConversionDeliveries(c.Request.Context(), site, payload)
 	if err != nil {
@@ -1327,6 +1339,7 @@ func (s *server) handleConsole(c *gin.Context) {
 			return map[string]any{
 				"config":   s.pfc != nil && s.pfc.IsCapabilityAvailable(ctx.Request.Context(), "/api/config"),
 				"ads":      s.pfc != nil && s.pfc.IsCapabilityAvailable(ctx.Request.Context(), "/api/ads"),
+				"ai":       s.pfc != nil && s.pfc.IsCapabilityAvailable(ctx.Request.Context(), "/api/ai"),
 				"realtime": s.pfc != nil && s.pfc.IsCapabilityAvailable(ctx.Request.Context(), "/api/realtime"),
 			}, nil
 		}),
@@ -1339,6 +1352,9 @@ func (s *server) handleConsole(c *gin.Context) {
 				return nil, err
 			}
 			return pg.Data, nil
+		}),
+		"sessions": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+			return s.loadRecentSessions(ctx.Request.Context(), tenantID, "", "", "", 50)
 		}),
 	})
 }

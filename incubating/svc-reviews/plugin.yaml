@@ -1,0 +1,125 @@
+# svc-reviews — Trustpilot 口碑评价同步、自动邀评与好评发奖中心
+# 核心定位：海外多站点通用（gameSites / clearfell / mmom 等）、零明文 PII/密钥入库、零首屏阻塞 LCP：
+#   1. 零延迟前台口碑卡片与 SEO 结构化数据 (/api/reviews/public/:siteKey/widget)：SHA-256 ETag + CORS 输出 trust_score、stars、1..5 星分布、精选/最新已验证评价与 Schema.org AggregateRating JSON-LD；
+#   2. 订单完结自动邀评 (POST /api/reviews/invitations)：客户邮箱内存即刻 SHA-256 哈希零明文落库，优先调用 Trustpilot Invitation Link API (referenceId=order_no)，降级直连 evaluate URL，并可选联动 svc-notify 发送事务邀评邮件；
+#   3. 评价同步、Webhook 实时验签与中立合规验证发奖：支持 Trustpilot API 同步与常量时间 webhook_secret 验签，匹配 reference_id(order_no) 幂等触发 svc-billing 金币奖励与 svc-lottery 抽奖券发放。
+manifest: v1
+id: svc-reviews
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/reviews
+  strip_path: false
+  public_routes:
+    - GET /console/*
+    - GET /public/*
+    - OPTIONS /public/*
+    - POST /public/webhook/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  optional_calls:
+    - svc-config:read
+    - svc-config:write
+    - svc-billing:topup
+    - svc-lottery:lottery.grant
+    - svc-notify:send
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理当前租户 Trustpilot 站点凭证、Webhook 密钥、精选评价与核验发奖策略 }
+    - { name: operator, desc: 查看站点评价与邀评流水、发起订单邀评及手动触发 Trustpilot 同步 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: reviews.read, desc: 查询 Trustpilot 站点口碑汇总、评价明细与脱敏订单邀评流水 }
+    - { name: reviews.invite, desc: 订单完成后创建 Trustpilot 邀评链接并可选触发邀评邮件通知 }
+    - { name: reviews.sync, desc: 触发站点 Trustpilot 评分与评价增量同步及已验证订单奖励结算 }
+    - { name: reviews.admin, desc: 创建、更新、删除 Trustpilot 站点、轮换 Webhook 密钥与管理精选评价 }
+
+open_api:
+  - { route: "GET /api/reviews/units", scope: reviews.read }
+  - { route: "GET /api/reviews/units/*", scope: reviews.read }
+  - { route: "GET /api/reviews/items", scope: reviews.read }
+  - { route: "POST /api/reviews/invitations", scope: reviews.invite }
+  - { route: "POST /api/reviews/units/*/sync", scope: reviews.sync }
+
+mcp_tools:
+  - name: reviews.get_summary
+    desc: 查询指定站点的 Trustpilot 口碑评分汇总（trust_score、星级分布、总评价数、发奖统计与精选评价）
+    route: GET /api/reviews/units/:siteKey
+    scope: reviews.read
+    approval_required: false
+    input_schema:
+      type: object
+      required: [siteKey]
+      properties:
+        siteKey: { type: string, description: "站点唯一标识（如 clearfell、mmom、gamesites）" }
+  - name: reviews.create_invitation
+    desc: 为已完成订单生成 Trustpilot 专属邀评链接（客户邮箱内存即刻 SHA-256 哈希零明文入库，自动绑定 referenceId=order_no 并可选通过 svc-notify 发送邀评邮件）
+    route: POST /api/reviews/invitations
+    scope: reviews.invite
+    approval_required: false
+    input_schema:
+      type: object
+      required: [site_key, order_no]
+      properties:
+        site_key: { type: string, description: "站点唯一标识" }
+        order_no: { type: string, description: "业务订单号（将作为 Trustpilot referenceId 用于核验发奖匹配）" }
+        buyer_user_id: { type: integer, description: "买家用户 ID（可选，用于联动发奖归属）" }
+        customer_email: { type: string, description: "买家邮箱（仅内存调用邀评 API/发信，服务端即刻 SHA-256 哈希绝不落库明文）" }
+        customer_name: { type: string, description: "买家称呼（可选）" }
+        locale: { type: string, description: "语言区域（如 en、en-US、de，默认 en）" }
+        redirect_url: { type: string, description: "评价完成后跳转回站点的 URL（可选）" }
+  - name: reviews.sync_unit
+    desc: 从 Trustpilot API 同步指定站点的最新 trust_score、星级分布与评价列表，并幂等触发匹配订单的金币与抽奖券奖励
+    route: POST /api/reviews/units/:siteKey/sync
+    scope: reviews.sync
+    approval_required: false
+    input_schema:
+      type: object
+      required: [siteKey]
+      properties:
+        siteKey: { type: string, description: "站点唯一标识" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "口碑评价中心 (Trustpilot)"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - REVIEWS_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - REVIEWS_VAULT_KEY
+    - REVIEWS_TP_API_BASE_URL
+    - REVIEWS_TP_INVITATIONS_BASE_URL
+
+data:
+  database: pf_svc_reviews
+  schema: svc_reviews
+
+test:
+  command: /contract-test

@@ -889,3 +889,306 @@ func TestSecurityGuardrailsMultiTenantAndRetry(t *testing.T) {
 		}
 	}
 }
+
+// 5. Test Single-Customer Step-by-Step Journey Timeline, Active Dwell Merging & AI / Heuristic Fallback Diagnosis!
+func TestCustomerSessionTimelineAndAIDiagnosis(t *testing.T) {
+	priv := setupTestEnv(t)
+	tenantAAdmin := mintUserJWT(t, priv, 10, "adminA", "admin", 301)
+	tenantBAdmin := mintUserJWT(t, priv, 20, "adminB", "admin", 302)
+
+	var aiAvailable atomic.Bool
+	aiAvailable.Store(true)
+	var aiPromptCaptured string
+	var aiMu sync.Mutex
+
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/ai/v1/chat/completions" {
+			if !aiAvailable.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"no Route matched with those values"}`))
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			aiMu.Lock()
+			aiPromptCaptured = string(raw)
+			aiMu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "gpt-4o-cro",
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": "## AI 诊断结论\n客户通过 Google 广告 (`gclid`) 落地 `/poe2/divine-orb` 并活跃阅读 18.5s（滚动 88%），随后进入 `/checkout` 停留 51.0s 未完成支付，属于典型结账页支付方式/手续费犹豫流失。",
+					},
+				}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockAI.Close()
+
+	pfc := pfclient.New(pfclient.Config{
+		GatewayURL:  mockAI.URL,
+		StaticToken: "svc-seo-internal-tok",
+		HTTPClient:  mockAI.Client(),
+	})
+	srv := newTestSeoServer(t, pfc)
+	router := srv.router()
+
+	// Create site for Tenant A
+	createRec := doJSONReq(t, router, http.MethodPost, "/api/seo/sites", tenantAAdmin, map[string]any{
+		"siteKey": "clearfell",
+		"name":    "Clearfell Main",
+		"mode":    "hub",
+		"origins": []string{"www.clearfell.gg"},
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create site failed (%d): %s", createRec.Code, createRec.Body.String())
+	}
+
+	baseMS := time.Now().UnixMilli() - 120000
+
+	// Session 1 (s_hesitate_1): Paid gclid customer -> page_view -> view_item -> page_exit (18500ms, scroll 88%) -> page_view /checkout -> begin_checkout -> page_exit (51000ms) -> drops off!
+	hesitateSteps := []map[string]any{
+		{
+			"event":       "page_view",
+			"event_id":    "evt-s1-step001",
+			"session_id":  "s_hesitate_1",
+			"visitor_id":  "v_buyer_88",
+			"step_seq":    1,
+			"path":        "/poe2/divine-orb",
+			"gclid":       "Cj0KCQiAHesitate99",
+			"utm_source":  "google",
+			"utm_campaign":"poe2_currency_us",
+			"scroll_pct":  25,
+			"occurred_ms": baseMS + 1000,
+		},
+		{
+			"event":                "view_item",
+			"event_id":             "evt-s1-step002",
+			"session_id":           "s_hesitate_1",
+			"visitor_id":           "v_buyer_88",
+			"step_seq":             2,
+			"path":                 "/poe2/divine-orb",
+			"gclid":                "Cj0KCQiAHesitate99",
+			"dwell_ms_since_enter": 6200,
+			"scroll_pct":           65,
+			"props":                map[string]any{"sku": "POE2-DIVINE-10"},
+			"occurred_ms":          baseMS + 7200,
+		},
+		{
+			"event":       "page_exit",
+			"event_id":    "evt-s1-step003",
+			"session_id":  "s_hesitate_1",
+			"visitor_id":  "v_buyer_88",
+			"step_seq":    3,
+			"path":        "/poe2/divine-orb",
+			"gclid":       "Cj0KCQiAHesitate99",
+			"dwell_ms":    18500,
+			"scroll_pct":  88,
+			"occurred_ms": baseMS + 19500,
+		},
+		{
+			"event":       "page_view",
+			"event_id":    "evt-s1-step004",
+			"session_id":  "s_hesitate_1",
+			"visitor_id":  "v_buyer_88",
+			"step_seq":    4,
+			"path":        "/checkout",
+			"from_path":   "/poe2/divine-orb",
+			"gclid":       "Cj0KCQiAHesitate99",
+			"occurred_ms": baseMS + 19600,
+		},
+		{
+			"event":                "begin_checkout",
+			"event_id":             "evt-s1-step005",
+			"session_id":           "s_hesitate_1",
+			"visitor_id":           "v_buyer_88",
+			"step_seq":             5,
+			"path":                 "/checkout",
+			"gclid":                "Cj0KCQiAHesitate99",
+			"dwell_ms_since_enter": 8400,
+			"value":                45.0,
+			"currency":             "USD",
+			"occurred_ms":          baseMS + 28000,
+		},
+		{
+			"event":       "page_exit",
+			"event_id":    "evt-s1-step006",
+			"session_id":  "s_hesitate_1",
+			"visitor_id":  "v_buyer_88",
+			"step_seq":    6,
+			"path":        "/checkout",
+			"from_path":   "/poe2/divine-orb",
+			"gclid":       "Cj0KCQiAHesitate99",
+			"dwell_ms":    51000,
+			"scroll_pct":  92,
+			"occurred_ms": baseMS + 70600,
+		},
+	}
+	for _, ev := range hesitateSteps {
+		rec := doJSONReq(t, router, http.MethodPost, "/api/seo/public/collect", "", ev,
+			[2]string{"Origin", "https://www.clearfell.gg"})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("collect step failed (%d): %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// Re-sending duplicate event_id must be idempotent (unique partial index on (tenant_id, site_key, event_id))
+	dupRec := doJSONReq(t, router, http.MethodPost, "/api/seo/public/collect", "", hesitateSteps[2],
+		[2]string{"Origin", "https://www.clearfell.gg"})
+	if dupRec.Code != http.StatusAccepted {
+		t.Fatalf("duplicate step collect should be idempotent 202, got %d", dupRec.Code)
+	}
+
+	// Session 2 (s_conv_2): Bing msclkid customer who converts with purchase (verify zero raw email in seo_session_steps!)
+	_ = doJSONReq(t, router, http.MethodPost, "/api/seo/public/collect", "", map[string]any{
+		"event":       "page_view",
+		"event_id":    "evt-s2-step001",
+		"session_id":  "s_conv_2",
+		"visitor_id":  "v_buyer_99",
+		"step_seq":    1,
+		"path":        "/d4/gold",
+		"msclkid":     "msclk_conv_99",
+		"occurred_ms": baseMS + 80000,
+	}, [2]string{"Origin", "https://www.clearfell.gg"})
+	_ = doJSONReq(t, router, http.MethodPost, "/api/seo/public/collect", "", map[string]any{
+		"event":       "page_exit",
+		"event_id":    "evt-s2-step002",
+		"session_id":  "s_conv_2",
+		"visitor_id":  "v_buyer_99",
+		"step_seq":    2,
+		"path":        "/d4/gold",
+		"dwell_ms":    14000,
+		"scroll_pct":  80,
+		"occurred_ms": baseMS + 94000,
+	}, [2]string{"Origin", "https://www.clearfell.gg"})
+	convRec := doJSONReq(t, router, http.MethodPost, "/api/seo/conversions", tenantAAdmin, map[string]any{
+		"site_key":    "clearfell",
+		"event":       "purchase",
+		"session_id":  "s_conv_2",
+		"visitor_id":  "v_buyer_99",
+		"order_no":    "ORD-CONV-2026",
+		"value":       88.80,
+		"currency":    "USD",
+		"path":        "/checkout/success",
+		"email":       "vip.customer@gmail.com",
+		"phone":       "+14158889999",
+		"occurred_ms": baseMS + 98000,
+	})
+	if convRec.Code != http.StatusOK {
+		t.Fatalf("purchase report failed (%d): %s", convRec.Code, convRec.Body.String())
+	}
+
+	// Verify ZERO raw PII in seo_session_steps
+	var stepProps []string
+	if err := srv.db.Table("seo_session_steps").Pluck("props_json", &stepProps).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, sp := range stepProps {
+		if strings.Contains(strings.ToLower(sp), "vip.customer") || strings.Contains(sp, "4158889999") {
+			t.Fatalf("ZERO-PII VIOLATION in seo_session_steps: %s", sp)
+		}
+	}
+
+	// Test GET /api/seo/sessions aggregation & filters
+	sessListRec := doJSONReq(t, router, http.MethodGet, "/api/seo/sessions?site_key=clearfell", tenantAAdmin, nil)
+	if sessListRec.Code != http.StatusOK {
+		t.Fatalf("list sessions failed (%d): %s", sessListRec.Code, sessListRec.Body.String())
+	}
+	var sessListOut struct {
+		Sessions []SessionSummary `json:"sessions"`
+	}
+	_ = json.Unmarshal(sessListRec.Body.Bytes(), &sessListOut)
+	if len(sessListOut.Sessions) != 2 {
+		t.Fatalf("expected 2 aggregated sessions, got %d", len(sessListOut.Sessions))
+	}
+
+	// Filter click_src=gclid&converted=false -> only s_hesitate_1
+	gclidRec := doJSONReq(t, router, http.MethodGet, "/api/seo/sessions?site_key=clearfell&click_src=gclid&converted=false", tenantAAdmin, nil)
+	var gclidOut struct {
+		Sessions []SessionSummary `json:"sessions"`
+	}
+	_ = json.Unmarshal(gclidRec.Body.Bytes(), &gclidOut)
+	if len(gclidOut.Sessions) != 1 || gclidOut.Sessions[0].SessionID != "s_hesitate_1" {
+		t.Fatalf("unexpected filtered sessions: %#v", gclidOut.Sessions)
+	}
+	if gclidOut.Sessions[0].TotalDwellMS != 69500 || gclidOut.Sessions[0].EntryPath != "/poe2/divine-orb" || gclidOut.Sessions[0].ExitPath != "/checkout" || gclidOut.Sessions[0].MaxScrollPct != 92 {
+		t.Fatalf("unexpected aggregated metrics on s_hesitate_1: %#v", gclidOut.Sessions[0])
+	}
+
+	// Tenant B CANNOT see or analyze Tenant A's sessions!
+	if rec := doJSONReq(t, router, http.MethodGet, "/api/seo/sessions/s_hesitate_1", tenantBAdmin, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for cross-tenant session lookup, got %d", rec.Code)
+	}
+
+	// Test GET /api/seo/sessions/s_hesitate_1 merged step timeline
+	tlRec := doJSONReq(t, router, http.MethodGet, "/api/seo/sessions/s_hesitate_1?site_key=clearfell", tenantAAdmin, nil)
+	if tlRec.Code != http.StatusOK {
+		t.Fatalf("get session timeline failed (%d): %s", tlRec.Code, tlRec.Body.String())
+	}
+	var tlOut struct {
+		Summary  SessionSummary        `json:"summary"`
+		Timeline []SessionTimelineStep `json:"timeline"`
+		Steps    []SEOSessionStep      `json:"steps"`
+	}
+	_ = json.Unmarshal(tlRec.Body.Bytes(), &tlOut)
+	if len(tlOut.Steps) != 6 {
+		t.Fatalf("expected 6 raw steps, got %d", len(tlOut.Steps))
+	}
+	// Merged timeline merges the two page_exit events onto the two page_view anchors -> 4 clean action steps!
+	if len(tlOut.Timeline) != 4 {
+		t.Fatalf("expected 4 merged timeline steps, got %d: %#v", len(tlOut.Timeline), tlOut.Timeline)
+	}
+	if tlOut.Timeline[0].Event != "page_view" || tlOut.Timeline[0].Path != "/poe2/divine-orb" || tlOut.Timeline[0].DwellMS != 18500 || tlOut.Timeline[0].ScrollPct != 88 {
+		t.Fatalf("page_exit dwell_ms=18500 was not merged onto first page_view step: %#v", tlOut.Timeline[0])
+	}
+	if tlOut.Timeline[2].Event != "page_view" || tlOut.Timeline[2].Path != "/checkout" || tlOut.Timeline[2].DwellMS != 51000 {
+		t.Fatalf("checkout page_exit dwell_ms=51000 was not merged onto /checkout page_view: %#v", tlOut.Timeline[2])
+	}
+
+	// Test POST /api/seo/sessions/s_hesitate_1/analyze with svc-ai available -> source == "ai"
+	aiRec := doJSONReq(t, router, http.MethodPost, "/api/seo/sessions/s_hesitate_1/analyze", tenantAAdmin, map[string]any{
+		"site_key": "clearfell",
+	})
+	if aiRec.Code != http.StatusOK {
+		t.Fatalf("analyze session (svc-ai) failed (%d): %s", aiRec.Code, aiRec.Body.String())
+	}
+	var aiOut struct {
+		Source   string   `json:"source"`
+		Model    string   `json:"model"`
+		Analysis string   `json:"analysis"`
+		Signals  []string `json:"signals"`
+	}
+	_ = json.Unmarshal(aiRec.Body.Bytes(), &aiOut)
+	if aiOut.Source != "ai" || aiOut.Model != "gpt-4o-cro" || !strings.Contains(aiOut.Analysis, "18.5s") {
+		t.Fatalf("unexpected svc-ai diagnosis response: %#v", aiOut)
+	}
+	aiMu.Lock()
+	if !strings.Contains(aiPromptCaptured, "18500") || !strings.Contains(aiPromptCaptured, "/poe2/divine-orb") {
+		t.Fatalf("svc-ai prompt missing step timeline context: %s", aiPromptCaptured)
+	}
+	aiMu.Unlock()
+
+	// Disable svc-ai (simulating standalone cluster without svc-ai installed) -> automatic heuristic fallback!
+	aiAvailable.Store(false)
+	pfc.ClearNegativeCache()
+
+	heurRec := doJSONReq(t, router, http.MethodPost, "/api/seo/sessions/s_hesitate_1/analyze", tenantAAdmin, map[string]any{
+		"site_key": "clearfell",
+	})
+	if heurRec.Code != http.StatusOK {
+		t.Fatalf("analyze session (heuristic fallback) failed (%d): %s", heurRec.Code, heurRec.Body.String())
+	}
+	var heurOut struct {
+		Source   string   `json:"source"`
+		Stage    string   `json:"stage"`
+		Analysis string   `json:"analysis"`
+		Signals  []string `json:"signals"`
+	}
+	_ = json.Unmarshal(heurRec.Body.Bytes(), &heurOut)
+	if heurOut.Source != "heuristic" || heurOut.Stage != "checkout_abandon" || !strings.Contains(heurOut.Analysis, "结账") {
+		t.Fatalf("unexpected heuristic fallback diagnosis: %#v", heurOut)
+	}
+}
