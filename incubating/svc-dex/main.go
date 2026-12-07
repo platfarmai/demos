@@ -441,8 +441,12 @@ func effectiveTenantID(claims *pfauth.Claims) int {
 	return 1
 }
 
+func canOverrideTenant(claims *pfauth.Claims) bool {
+	return claims != nil && claims.IsSuperAdmin()
+}
+
 func resolveTenantID(c *gin.Context, claims *pfauth.Claims, bodyTenantID int) int {
-	if claims != nil && (claims.Role == "admin" || claims.TokenType == "service") {
+	if canOverrideTenant(claims) {
 		if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
 			if v, err := strconv.Atoi(q); err == nil && v > 0 {
 				return v
@@ -476,11 +480,76 @@ func requestContextWithTrace(c *gin.Context, claims *pfauth.Claims) context.Cont
 	if obo := strings.TrimSpace(c.GetHeader("X-PF-User-Token")); obo != "" {
 		ctx = pfclient.WithUserToken(ctx, obo)
 	} else if claims != nil && claims.TokenType == "access" {
-		if authz := strings.TrimSpace(c.GetHeader("Authorization")); strings.HasPrefix(authz, "Bearer ") {
-			ctx = pfclient.WithUserToken(ctx, strings.TrimPrefix(authz, "Bearer "))
+		authz := strings.TrimSpace(c.GetHeader("Authorization"))
+		if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+			ctx = pfclient.WithUserToken(ctx, strings.TrimSpace(authz[7:]))
+		} else if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			ctx = pfclient.WithUserToken(ctx, strings.TrimSpace(ck))
 		}
 	}
 	return ctx
+}
+
+type BoundWalletView struct {
+	Address     string `json:"address"`
+	ChainFamily string `json:"chainFamily"`
+	Provider    string `json:"provider,omitempty"`
+}
+
+func fetchBoundWallets(ctx context.Context, pfc *pfclient.Client, userID int) []BoundWalletView {
+	out := []BoundWalletView{}
+	if pfc == nil || userID <= 0 {
+		return out
+	}
+	uCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	extList, err := pfc.UserIdentities(uCtx)
+	if err != nil || len(extList) == 0 {
+		return out
+	}
+	seen := make(map[string]bool, len(extList))
+	for _, ext := range extList {
+		if ext.UserID > 0 && ext.UserID != userID {
+			continue
+		}
+		prov := strings.ToLower(strings.TrimSpace(ext.Provider))
+		switch prov {
+		case "google", "discord", "github", "wechat", "feishu", "lark", "oidc", "oauth2", "password", "email":
+			continue
+		}
+		rawAddr := strings.TrimSpace(ext.ExternalID)
+		if rawAddr == "" {
+			continue
+		}
+		if strings.Contains(rawAddr, ":") {
+			parts := strings.Split(rawAddr, ":")
+			rawAddr = strings.TrimSpace(parts[len(parts)-1])
+		}
+		if cs, csErr := eip55Checksum(rawAddr); csErr == nil {
+			k := "evm:" + strings.ToLower(cs)
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, BoundWalletView{
+					Address:     cs,
+					ChainFamily: "evm",
+					Provider:    ext.Provider,
+				})
+			}
+			continue
+		}
+		if pub, bErr := decodeBase58(rawAddr); bErr == nil && len(pub) == 32 {
+			k := "solana:" + rawAddr
+			if !seen[k] {
+				seen[k] = true
+				out = append(out, BoundWalletView{
+					Address:     rawAddr,
+					ChainFamily: "solana",
+					Provider:    ext.Provider,
+				})
+			}
+		}
+	}
+	return out
 }
 
 // ── HTTP Router & Admin Console Wiring ──────────────────────────────
@@ -528,12 +597,13 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
-	// Contract Trio Probe
+	// Contract Trio Probe + Web3 SSO Bound Wallet Prefill
 	r.GET(mount+"/me", func(c *gin.Context) {
 		claims, ok := requireAuth(c)
 		if !ok {
 			return
 		}
+		boundWallets := fetchBoundWallets(requestContextWithTrace(c, claims), pfc, claims.UserId)
 		c.JSON(http.StatusOK, gin.H{
 			"service":      "svc-dex",
 			"nonCustodial": true,
@@ -542,6 +612,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			"role":         claims.Role,
 			"tenantId":     effectiveTenantID(claims),
 			"svc":          claims.Svc,
+			"boundWallets": boundWallets,
 		})
 	})
 
@@ -898,6 +969,9 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		reclaimExpiredReservations(c.Request.Context(), db, tenantID)
 
 		inertia.Render(c, "Console/Index", pfinertia.Props{
+			"boundWallets": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+				return fetchBoundWallets(requestContextWithTrace(ctx, claims), pfc, claims.UserId), nil
+			}),
 			"pools": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
 				return loadTenantPools(ctx.Request.Context(), db, tenantID)
 			}),

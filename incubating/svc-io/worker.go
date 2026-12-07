@@ -177,9 +177,6 @@ func (w *Worker) processOne(ctx context.Context) (bool, error) {
 	}
 
 	oboCtx := pfclient.WithRequestID(ctx, fmt.Sprintf("io-task-%d", task.ID))
-	if strings.TrimSpace(task.UserToken) != "" {
-		oboCtx = pfclient.WithUserToken(oboCtx, task.UserToken)
-	}
 
 	switch task.Direction {
 	case "export":
@@ -218,7 +215,9 @@ func (w *Worker) failTask(ctx context.Context, task *IOTask, errMsg string) {
 			"finished_at": &fin,
 		}).Error
 
-	_ = w.pfc.RealtimePush(ctx, pfclient.RealtimePushRequest{
+	rtCtx, rtCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer rtCancel()
+	_ = w.pfc.RealtimePush(rtCtx, pfclient.RealtimePushRequest{
 		TenantID: task.TenantID,
 		UserID:   task.UserID,
 		Event:    "io.task.completed",
@@ -420,8 +419,12 @@ func (w *Worker) executeExport(ctx context.Context, task *IOTask) {
 }
 
 func (w *Worker) fetchRowsFromEndpoint(ctx context.Context, sourcePath string) ([]map[string]any, error) {
+	cleanPath, vErr := validateInternalGatewayAPIPath(sourcePath)
+	if vErr != nil {
+		return nil, vErr
+	}
 	var raw json.RawMessage
-	if err := w.pfc.DoJSON(ctx, http.MethodGet, sourcePath, nil, &raw); err != nil {
+	if err := w.pfc.DoJSON(ctx, http.MethodGet, cleanPath, nil, &raw); err != nil {
 		return nil, err
 	}
 	trimmed := bytes.TrimSpace(raw)
@@ -511,6 +514,14 @@ func (w *Worker) executeImport(ctx context.Context, task *IOTask) {
 	targetWebhook := strings.TrimSpace(task.TargetWebhook)
 	if targetWebhook == "" && prof != nil && strings.TrimSpace(prof.ImportWebhook) != "" {
 		targetWebhook = strings.TrimSpace(prof.ImportWebhook)
+	}
+	if targetWebhook != "" {
+		validHook, whErr := validateInternalGatewayAPIPath(targetWebhook)
+		if whErr != nil {
+			w.failTask(ctx, task, "invalid target_webhook: "+whErr.Error())
+			return
+		}
+		targetWebhook = validHook
 	}
 
 	var (
@@ -1135,7 +1146,9 @@ func (w *Worker) notifyCompletion(
 	resultFileID, errorFileID int64,
 	filename string,
 ) {
-	_ = w.pfc.RealtimePush(ctx, pfclient.RealtimePushRequest{
+	rtCtx, rtCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer rtCancel()
+	_ = w.pfc.RealtimePush(rtCtx, pfclient.RealtimePushRequest{
 		TenantID: task.TenantID,
 		UserID:   task.UserID,
 		Event:    "io.task.completed",

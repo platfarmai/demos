@@ -25,6 +25,7 @@ import (
 
 type CryptoKeyRow struct {
 	KID         string    `gorm:"column:kid;primaryKey" json:"kid"`
+	TenantID    int       `gorm:"column:tenant_id;not null;default:0" json:"tenantId"`
 	Curve       string    `gorm:"column:curve;not null;default:'P-256'" json:"curve"`
 	PrivKeyEnc  string    `gorm:"column:priv_key_enc;not null" json:"-"`
 	PubKeyB64   string    `gorm:"column:pub_key_b64;not null" json:"pubKey"`
@@ -37,6 +38,7 @@ func (CryptoKeyRow) TableName() string { return pform.TableName("crypto_keys") }
 
 type CryptoChannelRow struct {
 	ID              string    `gorm:"column:id;primaryKey" json:"id"`
+	TenantID        int       `gorm:"column:tenant_id;not null;default:0" json:"tenantId"`
 	Name            string    `gorm:"column:name;not null" json:"name"`
 	Mode            string    `gorm:"column:mode;not null;default:'both'" json:"mode"` // ecdh | psk | both
 	PSKSecretEnc    string    `gorm:"column:psk_secret_enc;not null;default:''" json:"-"`
@@ -97,11 +99,11 @@ func gatewayBaseURL() string {
 
 func ensureActiveKeyAndDefaultChannel(db *gorm.DB) error {
 	var count int64
-	if err := db.Model(&CryptoKeyRow{}).Where("status = ?", "active").Count(&count).Error; err != nil {
+	if err := db.Model(&CryptoKeyRow{}).Where("tenant_id = ? AND status = ?", 0, "active").Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
-		if _, err := rotateECDHKey(db); err != nil {
+		if _, err := rotateECDHKey(db, 0); err != nil {
 			return err
 		}
 	}
@@ -113,6 +115,7 @@ func ensureActiveKeyAndDefaultChannel(db *gorm.DB) error {
 	}
 	defaultCh := CryptoChannelRow{
 		ID:              "default",
+		TenantID:        0,
 		Name:            "默认全栈安全通道 (Web / App)",
 		Mode:            "both",
 		PSKSecretEnc:    encPSK,
@@ -127,7 +130,7 @@ func ensureActiveKeyAndDefaultChannel(db *gorm.DB) error {
 	}).Create(&defaultCh).Error
 }
 
-func rotateECDHKey(db *gorm.DB) (*CryptoKeyRow, error) {
+func rotateECDHKey(db *gorm.DB, tenantID int) (*CryptoKeyRow, error) {
 	priv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -143,6 +146,7 @@ func rotateECDHKey(db *gorm.DB) (*CryptoKeyRow, error) {
 	}
 	row := CryptoKeyRow{
 		KID:         kid,
+		TenantID:    tenantID,
 		Curve:       "P-256",
 		PrivKeyEnc:  encPriv,
 		PubKeyB64:   base64.StdEncoding.EncodeToString(pubBytes),
@@ -151,7 +155,7 @@ func rotateECDHKey(db *gorm.DB) (*CryptoKeyRow, error) {
 	}
 	err = db.Transaction(func(tx *gorm.DB) error {
 		if uerr := tx.Model(&CryptoKeyRow{}).
-			Where("status = ?", "active").
+			Where("tenant_id = ? AND status = ?", tenantID, "active").
 			Update("status", "retiring").Error; uerr != nil {
 			return uerr
 		}
@@ -259,11 +263,15 @@ func openWireAndDeriveSession(db *gorm.DB, wire TunnelRequestWire) ([]byte, []by
 	switch mode {
 	case "ecdh":
 		var keyRow CryptoKeyRow
-		q := db.Where("status IN ?", []string{"active", "retiring"})
+		allowedTenants := []int{0}
+		if ch.TenantID > 0 {
+			allowedTenants = []int{ch.TenantID, 0}
+		}
+		q := db.Where("tenant_id IN ? AND status IN ?", allowedTenants, []string{"active", "retiring"})
 		if strings.TrimSpace(wire.KID) != "" {
 			q = q.Where("kid = ?", strings.TrimSpace(wire.KID))
 		} else {
-			q = q.Order("created_at DESC")
+			q = q.Order("tenant_id DESC, created_at DESC")
 		}
 		if err := q.First(&keyRow).Error; err != nil {
 			return nil, nil, "", &ch, errors.New("unknown or revoked server key kid")

@@ -27,9 +27,10 @@ auth:
 permissions:
   needs_identity: true
   calls:
-    - svc-realtime:publish
     - svc-audit:write
     - svc-config:read
+  optional_calls:
+    - svc-realtime:publish
 
 limits:
   rate_per_minute: 1200
@@ -57,7 +58,6 @@ mcp_tools:
     desc: 非托管查询链上 NFT (ERC-721 / ERC-1155 / SPL) 当前持有者地址（支持多节点容灾与 15s 缓存）
     route: POST /api/chain/query/owner-of
     scope: chain.read
-    required_scope: chain.read
     input_schema:
       type: object
       required: [chain, contract]
@@ -70,7 +70,6 @@ mcp_tools:
     desc: 查询钱包在指定链上的原生代币或 ERC-20 / ERC-721 / ERC-1155 / SPL 合约资产余额
     route: POST /api/chain/query/balance
     scope: chain.read
-    required_scope: chain.read
     input_schema:
       type: object
       required: [chain, address]
@@ -84,7 +83,6 @@ mcp_tools:
     desc: 解析 ENS (.eth)、Solana (.sol)、租户域名别名或校验标准钱包地址格式
     route: POST /api/chain/query/resolve
     scope: chain.read
-    required_scope: chain.read
     input_schema:
       type: object
       required: [name]
@@ -95,7 +93,6 @@ mcp_tools:
     desc: 查询当前租户已确认或已分叉回滚 (confirmed / reorged) 的链上合约事件索引记录
     route: GET /api/chain/events
     scope: chain.read
-    required_scope: chain.read
     input_schema:
       type: object
       properties:

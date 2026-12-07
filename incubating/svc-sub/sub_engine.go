@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 
 var (
 	errOrderNotFound   = errors.New("order not found")
+	errAmountMismatch  = errors.New("payment amount mismatch")
 	errPlanNotFound    = errors.New("plan not found or disabled")
 	errCodeNotFound    = errors.New("兑换码不存在")
 	errCodeDisabled    = errors.New("兑换码已停用")
@@ -406,6 +408,8 @@ func createCheckoutOrder(ctx context.Context, db *gorm.DB, pfc *pfclient.Client,
 	if pfc != nil {
 		pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		res, perr := pfc.PayCreateOrder(pCtx, pfclient.PayCreateOrderRequest{
+			MchOrderNo: orderNo,
+			IfCode:     ch,
 			BizOrderNo: orderNo,
 			Channel:    ch,
 			Amount:     plan.PriceCents,
@@ -494,6 +498,10 @@ func extendTenantSubscriptionTx(tx *gorm.DB, tenantID int, planCode string, dura
 }
 
 func fulfillOrder(ctx context.Context, db *gorm.DB, pfc *pfclient.Client, orderNo, actor, payOrderNo string) (*FulfillResult, error) {
+	return fulfillOrderWithAmountCheck(ctx, db, pfc, orderNo, actor, payOrderNo, 0)
+}
+
+func fulfillOrderWithAmountCheck(ctx context.Context, db *gorm.DB, pfc *pfclient.Client, orderNo, actor, payOrderNo string, reportedAmount int64) (*FulfillResult, error) {
 	orderNo = strings.TrimSpace(orderNo)
 	if orderNo == "" {
 		return nil, errOrderNotFound
@@ -505,6 +513,9 @@ func fulfillOrder(ctx context.Context, db *gorm.DB, pfc *pfclient.Client, orderN
 			return nil, errOrderNotFound
 		}
 		return nil, err
+	}
+	if reportedAmount > 0 && checkOrder.AmountCents > 0 && reportedAmount != checkOrder.AmountCents {
+		return nil, fmt.Errorf("%w: order=%d callback=%d", errAmountMismatch, checkOrder.AmountCents, reportedAmount)
 	}
 
 	var (
@@ -854,12 +865,12 @@ func redeemCodeForTenant(ctx context.Context, db *gorm.DB, pfc *pfclient.Client,
 	}, nil
 }
 
-// ── Webhook Verification ────────────────────────────────────────────
+// ── Webhook Verification (Fail-Closed) ──────────────────────────────
 
 func verifyWebhookSecret(secret, headerVal string, rawBody []byte) bool {
 	secret = strings.TrimSpace(secret)
 	if secret == "" {
-		return true
+		return false
 	}
 	hdr := strings.TrimSpace(headerVal)
 	if hdr == "" {
@@ -868,11 +879,37 @@ func verifyWebhookSecret(secret, headerVal string, rawBody []byte) bool {
 	if subtle.ConstantTimeCompare([]byte(hdr), []byte(secret)) == 1 {
 		return true
 	}
+	if strings.Contains(hdr, "v1=") {
+		var tsStr, v1Hex string
+		for _, part := range strings.Split(hdr, ",") {
+			part = strings.TrimSpace(part)
+			if strings.HasPrefix(part, "t=") {
+				tsStr = strings.TrimPrefix(part, "t=")
+			} else if strings.HasPrefix(part, "v1=") {
+				v1Hex = strings.ToLower(strings.TrimPrefix(part, "v1="))
+			}
+		}
+		if tsStr != "" && v1Hex != "" {
+			if ts, err := strconv.ParseInt(tsStr, 10, 64); err == nil {
+				diff := time.Now().Unix() - ts
+				if diff >= -300 && diff <= 300 {
+					mac := hmac.New(sha256.New, []byte(secret))
+					_, _ = mac.Write([]byte(tsStr + "."))
+					_, _ = mac.Write(rawBody)
+					expected := hex.EncodeToString(mac.Sum(nil))
+					if subtle.ConstantTimeCompare([]byte(v1Hex), []byte(expected)) == 1 {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
 	trimmedHex := strings.TrimPrefix(strings.ToLower(hdr), "sha256=")
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(rawBody)
 	expectedHex := hex.EncodeToString(mac.Sum(nil))
-	return hmac.Equal([]byte(trimmedHex), []byte(expectedHex))
+	return subtle.ConstantTimeCompare([]byte(trimmedHex), []byte(expectedHex)) == 1
 }
 
 func maxInt(a, b int) int {

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,9 +16,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/platfarmai/sdk/go/pfauth"
 	"github.com/platfarmai/sdk/go/pfclient"
+	"github.com/platfarmai/sdk/go/pfnet"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -35,9 +40,11 @@ var (
 	errLoopDetected      = errors.New("mesh loop or max hop limit exceeded")
 	errBudgetExceeded    = errors.New("mesh credit budget cap exceeded")
 	errApprovalNotFound  = errors.New("approval request not found")
+	errApprovalForbidden = errors.New("forbidden: cannot access or decide another tenant's approval")
 	errApprovalProcessed = errors.New("approval request already decided")
 
 	slugIdentRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
+	curlyParamRE = regexp.MustCompile(`\{[a-zA-Z0-9_.-]+\}`)
 	orderTokenRE = regexp.MustCompile(`(?i)\b([A-Z]{2,8}-[A-Z0-9_-]{2,32})\b`)
 	amountYuanRE = regexp.MustCompile(`(\d+(?:\.\d{1,2})?)\s*元`)
 	plainIntRE   = regexp.MustCompile(`\b(\d{1,9})\b`)
@@ -47,7 +54,7 @@ var (
 
 type MeshAgent struct {
 	ID            string    `gorm:"primaryKey;column:id" json:"id"`
-	TenantID      int       `gorm:"column:tenant_id" json:"tenantId"`
+	TenantID      int       `gorm:"primaryKey;column:tenant_id" json:"tenantId"`
 	Name          string    `gorm:"column:name" json:"name"`
 	Description   string    `gorm:"column:description" json:"description"`
 	Engine        string    `gorm:"column:engine" json:"engine"` // "llm" | "cli" | "external-a2a"
@@ -66,7 +73,7 @@ func (MeshAgent) TableName() string { return pform.TableName("mesh_agents") }
 
 type MeshCustomTool struct {
 	Name             string    `gorm:"primaryKey;column:name" json:"name"`
-	TenantID         int       `gorm:"column:tenant_id" json:"tenantId"`
+	TenantID         int       `gorm:"primaryKey;column:tenant_id" json:"tenantId"`
 	Service          string    `gorm:"column:service" json:"service"`
 	Description      string    `gorm:"column:description" json:"description"`
 	Method           string    `gorm:"column:method" json:"method"`
@@ -132,8 +139,10 @@ type MeshApproval struct {
 	TargetPath    string         `gorm:"column:target_path" json:"targetPath"`
 	ArgumentsJSON string         `gorm:"column:arguments_json" json:"argumentsJson"`
 	Arguments     map[string]any `gorm:"-" json:"arguments"`
-	RequestedBy   string         `gorm:"column:requested_by" json:"requestedBy"`
-	UserToken     string         `gorm:"column:user_token" json:"-"`
+	RequestedBy     string         `gorm:"column:requested_by" json:"requestedBy"`
+	RequesterUserID int            `gorm:"column:requester_user_id" json:"requesterUserId"`
+	RequesterRole   string         `gorm:"column:requester_role" json:"requesterRole"`
+	UserToken       string         `gorm:"column:user_token" json:"-"`
 	Status        string         `gorm:"column:status" json:"status"`
 	DecidedBy     string         `gorm:"column:decided_by" json:"decidedBy"`
 	DecisionNote  string         `gorm:"column:decision_note" json:"decisionNote"`
@@ -240,7 +249,10 @@ func seedDefaultAgents(db *gorm.DB) error {
 	}
 
 	for _, a := range seeds {
-		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&a).Error; err != nil {
+		if err := db.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "id"}},
+			DoNothing: true,
+		}).Create(&a).Error; err != nil {
 			return err
 		}
 	}
@@ -340,7 +352,82 @@ func normalizeSchema(in map[string]any) map[string]any {
 	return in
 }
 
-// loadMergedTools merges PF_MCP_CATALOG (or built-in standalone defaults) with tenant custom tools.
+var (
+	catalogFileMu      sync.Mutex
+	cachedCatalogPath  string
+	cachedCatalogMTime time.Time
+	cachedCatalogSize  int64
+	cachedCatalogItems []rawCatalogEntry
+)
+
+func decodeCatalogJSON(raw []byte) ([]rawCatalogEntry, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	if trimmed[0] == '[' {
+		var entries []rawCatalogEntry
+		if err := json.Unmarshal(trimmed, &entries); err == nil && len(entries) > 0 {
+			return entries, true
+		}
+		return nil, false
+	}
+	var env struct {
+		Tools []rawCatalogEntry `json:"tools"`
+		Items []rawCatalogEntry `json:"items"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err == nil {
+		if len(env.Tools) > 0 {
+			return env.Tools, true
+		}
+		if len(env.Items) > 0 {
+			return env.Items, true
+		}
+	}
+	return nil, false
+}
+
+func loadCatalogEntriesFromSource() ([]rawCatalogEntry, bool) {
+	catFile := strings.TrimSpace(os.Getenv("PF_MCP_CATALOG_FILE"))
+	if catFile == "" && strings.TrimSpace(os.Getenv("PF_MCP_CATALOG")) == "" {
+		if _, err := os.Stat("/pf/mcp-catalog.json"); err == nil {
+			catFile = "/pf/mcp-catalog.json"
+		}
+	}
+	if catFile != "" {
+		if st, err := os.Stat(catFile); err == nil && !st.IsDir() {
+			catalogFileMu.Lock()
+			if cachedCatalogPath == catFile &&
+				st.ModTime().Equal(cachedCatalogMTime) &&
+				st.Size() == cachedCatalogSize &&
+				cachedCatalogItems != nil {
+				cp := make([]rawCatalogEntry, len(cachedCatalogItems))
+				copy(cp, cachedCatalogItems)
+				catalogFileMu.Unlock()
+				return cp, len(cp) > 0
+			}
+			catalogFileMu.Unlock()
+
+			if raw, rErr := os.ReadFile(catFile); rErr == nil {
+				if entries, ok := decodeCatalogJSON(raw); ok {
+					catalogFileMu.Lock()
+					cachedCatalogPath = catFile
+					cachedCatalogMTime = st.ModTime()
+					cachedCatalogSize = st.Size()
+					cachedCatalogItems = append([]rawCatalogEntry(nil), entries...)
+					catalogFileMu.Unlock()
+					return entries, true
+				}
+			}
+		}
+	}
+	if rawEnv := strings.TrimSpace(os.Getenv("PF_MCP_CATALOG")); rawEnv != "" {
+		return decodeCatalogJSON([]byte(rawEnv))
+	}
+	return nil, false
+}
+
+// loadMergedTools merges PF_MCP_CATALOG_FILE / PF_MCP_CATALOG (or built-in standalone defaults) with tenant custom tools.
 func loadMergedTools(db *gorm.DB, tenantID int) ([]MeshTool, error) {
 	byName := make(map[string]MeshTool)
 	order := make([]string, 0, 16)
@@ -368,33 +455,26 @@ func loadMergedTools(db *gorm.DB, tenantID int) ([]MeshTool, error) {
 		byName[t.Name] = t
 	}
 
-	rawCatalog := strings.TrimSpace(os.Getenv("PF_MCP_CATALOG"))
-	parsedAny := false
-	if rawCatalog != "" {
-		var entries []rawCatalogEntry
-		if err := json.Unmarshal([]byte(rawCatalog), &entries); err == nil && len(entries) > 0 {
-			parsedAny = true
-			for _, e := range entries {
-				desc := strings.TrimSpace(e.Description)
-				if desc == "" {
-					desc = strings.TrimSpace(e.Desc)
-				}
-				putTool(MeshTool{
-					Name:             e.Name,
-					Service:          e.Service,
-					Description:      desc,
-					Desc:             desc,
-					Method:           e.Method,
-					Path:             e.Path,
-					Scope:            e.Scope,
-					ApprovalRequired: e.ApprovalRequired,
-					Source:           "catalog",
-					InputSchema:      e.InputSchema,
-				})
+	if entries, parsedAny := loadCatalogEntriesFromSource(); parsedAny {
+		for _, e := range entries {
+			desc := strings.TrimSpace(e.Description)
+			if desc == "" {
+				desc = strings.TrimSpace(e.Desc)
 			}
+			putTool(MeshTool{
+				Name:             e.Name,
+				Service:          e.Service,
+				Description:      desc,
+				Desc:             desc,
+				Method:           e.Method,
+				Path:             e.Path,
+				Scope:            e.Scope,
+				ApprovalRequired: e.ApprovalRequired,
+				Source:           "catalog",
+				InputSchema:      e.InputSchema,
+			})
 		}
-	}
-	if !parsedAny {
+	} else {
 		for _, bt := range defaultBuiltinCatalog() {
 			putTool(bt)
 		}
@@ -647,6 +727,9 @@ func selectSpecialistForTask(task string, explicitTool *ExplicitToolCall, agents
 		if !a.Enabled || a.ID == "supervisor" {
 			continue
 		}
+		if requiredScope != "" && !agentAllowsTool(a.AllowedScopes, requiredScope) {
+			continue
+		}
 		score := 0
 		if requiredScope != "" && agentAllowsTool(a.AllowedScopes, requiredScope) && a.AllowedScopes != "*" {
 			score += 25
@@ -854,6 +937,7 @@ func tryLLMToolPlan(ctx context.Context, pfc *pfclient.Client, agent MeshAgent, 
 type ExecuteTaskInput struct {
 	TenantID      int
 	UserID        int
+	RequesterRole string
 	Actor         string
 	RawUserToken  string
 	AgentID       string
@@ -948,6 +1032,100 @@ func chargeStepBudget(
 	return currentUsed + cost, nil
 }
 
+func isExternalHTTPPath(p string) bool {
+	lp := strings.ToLower(strings.TrimSpace(p))
+	return strings.HasPrefix(lp, "http://") || strings.HasPrefix(lp, "https://")
+}
+
+func validateCustomToolTarget(rawPath string) error {
+	p := strings.TrimSpace(rawPath)
+	if p == "" || strings.ContainsAny(p, "\r\n\t\\") {
+		return errors.New("path cannot be empty or contain control characters")
+	}
+	if isExternalHTTPPath(p) {
+		sanitized := curlyParamRE.ReplaceAllString(p, "param")
+		return pfnet.ValidateExternalURL(sanitized)
+	}
+	if !strings.HasPrefix(p, "/api/") || strings.HasPrefix(p, "//") {
+		return errors.New("internal tool path must start with '/api/'")
+	}
+	return nil
+}
+
+func lookupArgValue(args map[string]any, name string) (any, string, bool) {
+	if len(args) == 0 {
+		return nil, "", false
+	}
+	if v, ok := args[name]; ok && v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
+		return v, name, true
+	}
+	for k, v := range args {
+		if strings.EqualFold(k, name) && v != nil && strings.TrimSpace(fmt.Sprint(v)) != "" {
+			return v, k, true
+		}
+	}
+	return nil, "", false
+}
+
+// substituteToolPathParams replaces :param and {param} placeholders in rawPath using escaped values from args.
+func substituteToolPathParams(rawPath string, args map[string]any) (string, map[string]any, error) {
+	remaining := make(map[string]any, len(args))
+	for k, v := range args {
+		remaining[k] = v
+	}
+
+	prefix := ""
+	pathAndQuery := strings.TrimSpace(rawPath)
+	if isExternalHTTPPath(pathAndQuery) {
+		schemeIdx := strings.Index(pathAndQuery, "://")
+		rest := pathAndQuery[schemeIdx+3:]
+		slashIdx := strings.IndexAny(rest, "/?")
+		if slashIdx < 0 {
+			return pathAndQuery, remaining, nil
+		}
+		prefix = pathAndQuery[:schemeIdx+3+slashIdx]
+		pathAndQuery = rest[slashIdx:]
+	}
+
+	pathPart := pathAndQuery
+	rawQuery := ""
+	if qIdx := strings.IndexByte(pathAndQuery, '?'); qIdx >= 0 {
+		pathPart = pathAndQuery[:qIdx]
+		rawQuery = pathAndQuery[qIdx:]
+	}
+
+	segs := strings.Split(pathPart, "/")
+	for i, seg := range segs {
+		paramName := ""
+		if strings.HasPrefix(seg, ":") && len(seg) > 1 {
+			paramName = seg[1:]
+		} else if strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}") && len(seg) > 2 {
+			paramName = seg[1 : len(seg)-1]
+		}
+		if paramName == "" {
+			continue
+		}
+		val, matchedKey, ok := lookupArgValue(args, paramName)
+		if !ok {
+			return "", nil, fmt.Errorf("missing required path parameter %q for tool path %s", paramName, rawPath)
+		}
+		segs[i] = url.PathEscape(fmt.Sprint(val))
+		delete(remaining, matchedKey)
+	}
+
+	resolved := prefix + strings.Join(segs, "/") + rawQuery
+	return resolved, remaining, nil
+}
+
+func pushMeshRealtimeBestEffort(ctx context.Context, pfc *pfclient.Client, req pfclient.RealtimePushRequest) {
+	if pfc == nil {
+		return
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = pfc.RealtimePush(rCtx, req)
+}
+
 func executeDownstreamToolHTTP(
 	ctx context.Context,
 	pfc *pfclient.Client,
@@ -957,28 +1135,21 @@ func executeDownstreamToolHTTP(
 	nextHop int,
 	traceID string,
 ) (any, error) {
-	callCtx := ctx
-	if rawUserToken != "" {
-		callCtx = pfclient.WithUserToken(callCtx, rawUserToken)
-	}
-	if nextHop > 0 {
-		callCtx = pfclient.WithMeshHop(callCtx, nextHop)
-	}
-	if traceID != "" {
-		callCtx = pfclient.WithMeshTrace(callCtx, traceID)
-	}
-
 	method := strings.ToUpper(strings.TrimSpace(tool.Method))
 	if method == "" {
 		method = http.MethodPost
 	}
-	targetPath := strings.TrimSpace(tool.Path)
+
+	targetPath, queryArgs, subErr := substituteToolPathParams(tool.Path, args)
+	if subErr != nil {
+		return nil, subErr
+	}
 
 	var reqBody any
 	if method == http.MethodGet || method == http.MethodHead {
-		if len(args) > 0 {
+		if len(queryArgs) > 0 {
 			q := url.Values{}
-			for k, v := range args {
+			for k, v := range queryArgs {
 				if v != nil {
 					q.Set(k, fmt.Sprintf("%v", v))
 				}
@@ -997,6 +1168,64 @@ func executeDownstreamToolHTTP(
 		} else {
 			reqBody = args
 		}
+	}
+
+	// External HTTP/HTTPS custom tool: enforce SSRF guard via pfnet and NEVER forward internal service or OBO JWTs!
+	if isExternalHTTPPath(targetPath) {
+		if err := pfnet.ValidateExternalURL(targetPath); err != nil {
+			return nil, err
+		}
+		var bodyReader io.Reader
+		if reqBody != nil {
+			b, mErr := json.Marshal(reqBody)
+			if mErr != nil {
+				return nil, mErr
+			}
+			bodyReader = bytes.NewReader(b)
+		}
+		req, rErr := http.NewRequestWithContext(ctx, method, targetPath, bodyReader)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Accept", "application/json")
+		if reqBody != nil {
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		}
+		extClient := pfnet.NewSafeExternalClient(12 * time.Second)
+		resp, dErr := extClient.Do(req)
+		if dErr != nil {
+			return nil, dErr
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, &pfclient.APIError{
+				StatusCode: resp.StatusCode,
+				RawBody:    strings.TrimSpace(string(raw)),
+			}
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return map[string]any{"ok": true}, nil
+		}
+		var out any
+		if jErr := json.Unmarshal(raw, &out); jErr != nil {
+			return map[string]any{"raw": string(raw)}, nil
+		}
+		return out, nil
+	}
+
+	callCtx := ctx
+	if rawUserToken != "" {
+		callCtx = pfclient.WithUserToken(callCtx, rawUserToken)
+	}
+	if nextHop > 0 {
+		callCtx = pfclient.WithMeshHop(callCtx, nextHop)
+	}
+	if traceID != "" {
+		callCtx = pfclient.WithMeshTrace(callCtx, traceID)
 	}
 
 	var out any
@@ -1381,17 +1610,19 @@ func executeMeshTask(ctx context.Context, db *gorm.DB, pfc *pfclient.Client, in 
 			argBytes = []byte("{}")
 		}
 		approval := MeshApproval{
-			TenantID:      in.TenantID,
-			RunID:         runID,
-			AgentID:       activeAgent.ID,
-			ToolName:      tool.Name,
-			Method:        tool.Method,
-			TargetPath:    tool.Path,
-			ArgumentsJSON: string(argBytes),
-			RequestedBy:   in.Actor,
-			UserToken:     in.RawUserToken,
-			Status:        "pending",
-			CreatedAt:     time.Now().UTC(),
+			TenantID:        in.TenantID,
+			RunID:           runID,
+			AgentID:         activeAgent.ID,
+			ToolName:        tool.Name,
+			Method:          tool.Method,
+			TargetPath:      tool.Path,
+			ArgumentsJSON:   string(argBytes),
+			RequestedBy:     in.Actor,
+			RequesterUserID: in.UserID,
+			RequesterRole:   in.RequesterRole,
+			UserToken:       "",
+			Status:          "pending",
+			CreatedAt:       time.Now().UTC(),
 		}
 		if err := db.Create(&approval).Error; err != nil {
 			return nil, err
@@ -1410,7 +1641,7 @@ func executeMeshTask(ctx context.Context, db *gorm.DB, pfc *pfclient.Client, in 
 		}
 
 		if pfc != nil {
-			_ = pfc.RealtimePush(ctx, pfclient.RealtimePushRequest{
+			pushMeshRealtimeBestEffort(ctx, pfc, pfclient.RealtimePushRequest{
 				TenantID: in.TenantID,
 				Event:    "mesh.approval.requested",
 				Data: map[string]any{
@@ -1544,8 +1775,9 @@ func decideApproval(
 	db *gorm.DB,
 	pfc *pfclient.Client,
 	approvalID int64,
+	approverClaims *pfauth.Claims,
 	adminUsername string,
-	fallbackAdminToken string,
+	liveApproverToken string,
 	decision string,
 	note string,
 ) (*MeshApproval, *MeshRun, error) {
@@ -1565,6 +1797,9 @@ func decideApproval(
 			return nil, nil, errApprovalNotFound
 		}
 		return nil, nil, err
+	}
+	if !canOverrideTenant(approverClaims) && approval.TenantID != effectiveTenantID(approverClaims) {
+		return nil, nil, errApprovalForbidden
 	}
 	if approval.Status != "pending" {
 		return nil, nil, errApprovalProcessed
@@ -1622,7 +1857,7 @@ func decideApproval(
 		}
 
 		if pfc != nil {
-			_ = pfc.RealtimePush(ctx, pfclient.RealtimePushRequest{
+			pushMeshRealtimeBestEffort(ctx, pfc, pfclient.RealtimePushRequest{
 				TenantID: approval.TenantID,
 				Event:    "mesh.approval.resolved",
 				Data: map[string]any{
@@ -1666,10 +1901,7 @@ func decideApproval(
 	if strings.TrimSpace(approval.ArgumentsJSON) != "" {
 		_ = json.Unmarshal([]byte(approval.ArgumentsJSON), &args)
 	}
-	oboToken := strings.TrimSpace(approval.UserToken)
-	if oboToken == "" {
-		oboToken = fallbackAdminToken
-	}
+	oboToken := strings.TrimSpace(liveApproverToken)
 
 	toolSpec := MeshTool{
 		Name:   approval.ToolName,
@@ -1733,7 +1965,7 @@ func decideApproval(
 	}
 
 	if pfc != nil {
-		_ = pfc.RealtimePush(ctx, pfclient.RealtimePushRequest{
+		pushMeshRealtimeBestEffort(ctx, pfc, pfclient.RealtimePushRequest{
 			TenantID: approval.TenantID,
 			Event:    "mesh.approval.resolved",
 			Data: map[string]any{

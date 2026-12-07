@@ -561,6 +561,7 @@ func (m *CameraManager) runMotionRecording(inst *CameraInstance, rtspURL string,
 
 	endTime := time.Now()
 	recording := &models.Recording{
+		TenantID:    cam.TenantID,
 		CameraID:    cam.ID,
 		StartTime:   startTime,
 		EndTime:     endTime,
@@ -623,7 +624,15 @@ func (m *CameraManager) onSegmentComplete(cameraID uint, segment *ffmpeg.Segment
 	}
 	segment.FilePath = newPath
 
+	camTenantID := 0
+	m.mu.RLock()
+	if inst, ok := m.cameras[cameraID]; ok && inst != nil && inst.Model != nil {
+		camTenantID = inst.Model.TenantID
+	}
+	m.mu.RUnlock()
+
 	recording := &models.Recording{
+		TenantID:     camTenantID,
 		CameraID:     cameraID,
 		StartTime:    segment.StartTime,
 		EndTime:      segment.EndTime,
@@ -966,6 +975,7 @@ func (m *CameraManager) takeSnapshots() {
 			}
 
 			snapshot := &models.Snapshot{
+				TenantID:    inst.Model.TenantID,
 				CameraID:    inst.Model.ID,
 				Timestamp:   time.Now(),
 				FilePath:    path,
@@ -995,7 +1005,12 @@ func (m *CameraManager) ListCameras() ([]models.Camera, error) {
 }
 
 func (m *CameraManager) SaveSnapshot(cameraID uint, path string, fileType string) error {
+	camTenantID := 0
+	if cam, err := m.GetCamera(cameraID); err == nil && cam != nil {
+		camTenantID = cam.TenantID
+	}
 	snapshot := &models.Snapshot{
+		TenantID:    camTenantID,
 		CameraID:    cameraID,
 		Timestamp:   time.Now(),
 		FilePath:    path,

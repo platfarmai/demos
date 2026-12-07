@@ -84,6 +84,20 @@ func setValidationErrorsWithCookie(c *gin.Context, cookieName string, errs map[s
 	writeFlashCookie(c, cookieName, fp)
 }
 
+func isHTTPSRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	if c.Request.TLS != nil {
+		return true
+	}
+	proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))
+	if comma := strings.IndexByte(proto, ','); comma >= 0 {
+		proto = strings.TrimSpace(proto[:comma])
+	}
+	return strings.EqualFold(proto, "https")
+}
+
 func writeFlashCookie(c *gin.Context, cookieName string, fp *flashPayload) {
 	raw, err := json.Marshal(fp)
 	if err != nil {
@@ -96,6 +110,7 @@ func writeFlashCookie(c *gin.Context, cookieName string, fp *flashPayload) {
 		Path:     "/",
 		MaxAge:   60,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(c),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -119,6 +134,7 @@ func readAndClearFlashCookie(c *gin.Context, cookieName string) (*flashPayload, 
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(c),
 		SameSite: http.SameSiteLaxMode,
 	})
 

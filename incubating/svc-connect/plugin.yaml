@@ -1,0 +1,141 @@
+# svc-connect — 统一第三方平台连接器、共享 Token 中心与单 URL Webhook 扇出路由器
+# 支持渠道：微信公众号 (wechat_mp)、企业微信 / 微信客服 (wecom)、飞书 / Lark (feishu)、Discord (discord) 及零配置沙箱 (sandbox)。
+# 核心能力：
+#   1. 零明文凭证入库：仅保存应用元数据与 svc-config 命名空间指针，运行时按需拉取密文并绝不对外回显；
+#   2. Single-Flight 分布式 Access Token 共享：彻底消除多服务并发刷新导致微信/企微/飞书 Token 互踢失效；
+#   3. 单 Callback URL 多下游事件扇出：统一验签、AES-256-CBC/Ed25519 解密与握手、幂等去重并按事件模式精准路由与重放；
+#   4. 认证代理与高频动作封装：自动附带共享 Token，遇 401/40001/42001/40014/99991663 自动强刷并重试一次。
+manifest: v1
+id: svc-connect
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/connect
+  strip_path: false
+  public_routes:
+    - GET /webhooks/*
+    - POST /webhooks/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-config:read
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin,    desc: 注册连接器应用、配置 Webhook 扇出路由、重放投递与调用全部平台动作 }
+    - { name: operator, desc: 查看应用与投递日志、获取共享 Token 及执行平台消息发送动作 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: read,  desc: 查询已注册连接器应用、路由规则与 Webhook 事件/投递日志 }
+    - { name: token, desc: 获取或强制刷新平台共享 access_token }
+    - { name: send,  desc: 通过连接器代理调用上游 API 或发送微信/企微/飞书/Discord 动作消息 }
+    - { name: admin, desc: 注册与维护连接器应用、配置事件路由规则与重放投递 }
+
+open_api:
+  - { route: "POST /api/connect/apps/*/token",                   scope: token }
+  - { route: "POST /api/connect/apps/*/proxy",                   scope: send }
+  - { route: "POST /api/connect/apps/*/actions/wechat-menu",     scope: send }
+  - { route: "POST /api/connect/apps/*/actions/wechat-template", scope: send }
+  - { route: "POST /api/connect/apps/*/actions/feishu-message",  scope: send }
+  - { route: "POST /api/connect/apps/*/actions/discord-message", scope: send }
+
+mcp_tools:
+  - name: connect_get_token
+    desc: 获取指定第三方平台连接器的共享 access_token（内置 Single-Flight 防并发互踢与提前 300s 主动刷新）
+    route: POST /api/connect/apps/:appKey/token
+    scope: token
+    input_schema:
+      type: object
+      required: [appKey]
+      properties:
+        appKey: { type: string, description: "连接器应用标识（如 wechat_main / feishu_bot）" }
+        forceRefresh: { type: boolean, description: "是否强制绕过缓存重新向上游换取新 Token" }
+  - name: connect_wechat_menu_publish
+    desc: 发布或更新微信公众号自定义菜单（自动注入共享 access_token 并在失效时强刷重试）
+    route: POST /api/connect/apps/:appKey/actions/wechat-menu
+    scope: send
+    input_schema:
+      type: object
+      required: [appKey, button]
+      properties:
+        appKey: { type: string }
+        button: { type: array, items: { type: object } }
+  - name: connect_wechat_template_send
+    desc: 发送微信公众号模板消息通知
+    route: POST /api/connect/apps/:appKey/actions/wechat-template
+    scope: send
+    input_schema:
+      type: object
+      required: [appKey, touser, template_id, data]
+      properties:
+        appKey: { type: string }
+        touser: { type: string }
+        template_id: { type: string }
+        url: { type: string }
+        data: { type: object }
+  - name: connect_feishu_message_send
+    desc: 发送飞书/Lark 即时消息或交互卡片（/open-apis/im/v1/messages）
+    route: POST /api/connect/apps/:appKey/actions/feishu-message
+    scope: send
+    input_schema:
+      type: object
+      required: [appKey, receive_id, msg_type, content]
+      properties:
+        appKey: { type: string }
+        receive_id_type: { type: string, enum: [open_id, user_id, union_id, email, chat_id] }
+        receive_id: { type: string }
+        msg_type: { type: string }
+        content: { type: string }
+  - name: connect_discord_message_send
+    desc: 向指定 Discord 频道发送 Bot 文本或 Embed 消息
+    route: POST /api/connect/apps/:appKey/actions/discord-message
+    scope: send
+    input_schema:
+      type: object
+      required: [appKey, channel_id]
+      properties:
+        appKey: { type: string }
+        channel_id: { type: string }
+        content: { type: string }
+        embeds: { type: array, items: { type: object } }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "平台连接器"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional  # Discord / 海外飞书自动走平台出网代理，国内微信/企微直连
+  env:
+    - CONNECT_DATABASE_URL
+    - DATABASE_URL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+
+data:
+  database: pf_svc_connect
+  schema: svc_connect
+
+test:
+  command: /contract-test

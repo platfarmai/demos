@@ -208,3 +208,99 @@ func sealWithExplicitIV(key32, iv12, plaintext []byte) (string, error) {
 	}
 	return base64.StdEncoding.EncodeToString(gcm.Seal(nil, iv12, plaintext, nil)), nil
 }
+
+func TestCryptoTenantIsolationAndSuperAdminKeyRotationGuard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubDER, _ := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	pubPath := filepath.Join(t.TempDir(), "jwt.pub")
+	_ = os.WriteFile(pubPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}), 0o644)
+	t.Setenv("JWT_PUBLIC_KEY_FILE", pubPath)
+	pfauth.Load()
+
+	signTok := func(userID int, role string, tenantID int) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+			"iss":       "pf-auth",
+			"aud":       "platfarm",
+			"tokenType": "access",
+			"userId":    userID,
+			"username":  "u",
+			"role":      role,
+			"tenantId":  tenantID,
+			"exp":       time.Now().Add(time.Hour).Unix(),
+		})
+		s, _ := tok.SignedString(priv)
+		return s
+	}
+
+	superAdminTok := signTok(1, "admin", 0)
+	tenant2AdminTok := signTok(2, "admin", 2)
+	tenant3AdminTok := signTok(3, "admin", 3)
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initCryptoDB(db); err != nil {
+		t.Fatal(err)
+	}
+	r := newRouter(db)
+
+	// 1. Tenant admin (tenantId=2) MUST NOT rotate cluster-wide default key!
+	rotDeny := httptest.NewRecorder()
+	reqDeny := httptest.NewRequest(http.MethodPost, "/api/crypto/admin/keys/rotate", nil)
+	reqDeny.Header.Set("Authorization", "Bearer "+tenant2AdminTok)
+	r.ServeHTTP(rotDeny, reqDeny)
+	if rotDeny.Code != http.StatusForbidden {
+		t.Fatalf("tenant admin rotating cluster-wide key got %d, want 403", rotDeny.Code)
+	}
+
+	// 2. Superadmin (tenantId=0) CAN rotate cluster-wide default key!
+	rotOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/crypto/admin/keys/rotate", nil)
+	reqOK.Header.Set("Authorization", "Bearer "+superAdminTok)
+	r.ServeHTTP(rotOK, reqOK)
+	if rotOK.Code != http.StatusOK {
+		t.Fatalf("superadmin key rotate failed: %d %s", rotOK.Code, rotOK.Body.String())
+	}
+
+	// 3. Tenant 2 admin CAN rotate its own tenant key (?tenantId=2) and create channel "t2-app", isolated from Tenant 3!
+	rotT2 := httptest.NewRecorder()
+	reqT2 := httptest.NewRequest(http.MethodPost, "/api/crypto/admin/keys/rotate?tenantId=2", nil)
+	reqT2.Header.Set("Authorization", "Bearer "+tenant2AdminTok)
+	r.ServeHTTP(rotT2, reqT2)
+	if rotT2.Code != http.StatusOK {
+		t.Fatalf("tenant 2 scoped key rotate failed: %d %s", rotT2.Code, rotT2.Body.String())
+	}
+
+	putCh := httptest.NewRecorder()
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/crypto/admin/channels/t2-app", strings.NewReader(`{"name":"T2 App","mode":"both","enabled":true}`))
+	reqPut.Header.Set("Content-Type", "application/json")
+	reqPut.Header.Set("Authorization", "Bearer "+tenant2AdminTok)
+	r.ServeHTTP(putCh, reqPut)
+	if putCh.Code != http.StatusOK {
+		t.Fatalf("tenant 2 create channel failed: %d %s", putCh.Code, putCh.Body.String())
+	}
+
+	// Tenant 3 admin MUST NOT overwrite or delete Tenant 2's channel or default channel!
+	hijackW := httptest.NewRecorder()
+	reqHijack := httptest.NewRequest(http.MethodPut, "/api/crypto/admin/channels/t2-app", strings.NewReader(`{"name":"Hijack","mode":"both","enabled":true}`))
+	reqHijack.Header.Set("Content-Type", "application/json")
+	reqHijack.Header.Set("Authorization", "Bearer "+tenant3AdminTok)
+	r.ServeHTTP(hijackW, reqHijack)
+	if hijackW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 cross-tenant channel overwrite, got %d", hijackW.Code)
+	}
+
+	defMutW := httptest.NewRecorder()
+	reqDef := httptest.NewRequest(http.MethodPost, "/api/crypto/admin/channels/default/rotate-psk", nil)
+	reqDef.Header.Set("Authorization", "Bearer "+tenant2AdminTok)
+	r.ServeHTTP(defMutW, reqDef)
+	if defMutW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on tenant admin rotating default channel PSK, got %d", defMutW.Code)
+	}
+}

@@ -26,12 +26,14 @@ auth:
 
 permissions:
   needs_identity: true
+  calls_mcp_catalog: true
   calls:
     - svc-ai:call
-    - svc-ai:cli
-    - svc-rag:rag.read
-    - svc-billing:charge
     - svc-audit:write
+  optional_calls:
+    - svc-ai:cli
+    - svc-billing:charge
+    - svc-rag:rag.read
     - svc-realtime:publish
     - svc-pay:pay.order.read
     - svc-pay:pay.order.write
@@ -67,6 +69,7 @@ runtime:
   env:
     - MESH_DATABASE_URL
     - DATABASE_URL
+    - PF_MCP_CATALOG_FILE
     - PF_MCP_CATALOG
     - GATEWAY_URL
     - PF_CLIENT_ID

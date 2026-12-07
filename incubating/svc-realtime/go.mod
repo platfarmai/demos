@@ -8,6 +8,7 @@ require (
 	github.com/platfarmai/sdk/go/pfauth v0.0.0
 	github.com/platfarmai/sdk/go/pfclient v0.0.0
 	github.com/platfarmai/sdk/go/pfinertia v0.0.0
+	github.com/platfarmai/sdk/go/pfnet v0.0.0
 	github.com/platfarmai/sdk/go/pform v0.0.0
 	github.com/quic-go/quic-go v0.66.0
 	google.golang.org/grpc v1.85.0
@@ -77,6 +78,7 @@ replace (
 	github.com/platfarmai/sdk/go/pfclient => ./sdk/pfclient
 	github.com/platfarmai/sdk/go/pfcrypto => ./sdk/pfcrypto
 	github.com/platfarmai/sdk/go/pfinertia => ./sdk/pfinertia
+	github.com/platfarmai/sdk/go/pfnet => ./sdk/pfnet
 	github.com/platfarmai/sdk/go/pform => ./sdk/pform
 	platfarm/sdk/go/metrics => ./sdk/metrics
 )

@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/platfarmai/sdk/go/pfclient"
+	"github.com/platfarmai/sdk/go/pfnet"
 	"github.com/platfarmai/sdk/go/pform"
 	"gorm.io/gorm"
 )
@@ -41,18 +44,47 @@ func (RealtimeRouteRow) TableName() string {
 
 // Dispatcher resolves rt_routes and forwards inbound client RPC events to upstream HTTP services.
 type Dispatcher struct {
-	db     *gorm.DB
-	client *http.Client
+	db         *gorm.DB
+	pfc        *pfclient.Client
+	gatewayHC  *http.Client
+	externalHC *http.Client
 }
 
 // NewDispatcher creates a new upstream HTTP RPC dispatcher backed by db.
 func NewDispatcher(db *gorm.DB) *Dispatcher {
 	return &Dispatcher{
-		db: db,
-		client: &http.Client{
-			Timeout: 35 * time.Second,
-		},
+		db:         db,
+		pfc:        pfclient.FromEnv(),
+		gatewayHC:  &http.Client{Timeout: 35 * time.Second},
+		externalHC: pfnet.NewSafeExternalClient(35 * time.Second),
 	}
+}
+
+func isRelativeRealtimeGatewayPath(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.HasPrefix(s, "/api/") && !strings.HasPrefix(s, "//") && !strings.HasPrefix(s, `/\`) && !strings.ContainsAny(s, "\r\n\t\\")
+}
+
+func validateRealtimeRouteTargetURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("targetUrl is required")
+	}
+	if isRelativeRealtimeGatewayPath(s) {
+		return s, nil
+	}
+	if err := pfnet.ValidateExternalURL(s); err != nil {
+		return "", fmt.Errorf("invalid targetUrl: %w", err)
+	}
+	return s, nil
+}
+
+func internalGatewayBaseURL() string {
+	gw := strings.TrimRight(strings.TrimSpace(os.Getenv("GATEWAY_URL")), "/")
+	if gw == "" {
+		gw = "http://gateway:8000"
+	}
+	return gw
 }
 
 type upstreamRPCBody struct {
@@ -182,7 +214,20 @@ func (d *Dispatcher) DispatchRPC(ctx context.Context, sub *Subscriber, event str
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, route.TargetURL, bytes.NewReader(bodyBytes))
+	targetURL := strings.TrimSpace(route.TargetURL)
+	isInternalGateway := isRelativeRealtimeGatewayPath(targetURL)
+	var hc *http.Client
+	if isInternalGateway {
+		targetURL = internalGatewayBaseURL() + targetURL
+		hc = d.gatewayHC
+	} else {
+		if err := pfnet.ValidateExternalURL(targetURL); err != nil {
+			return nil, fmt.Errorf("blocked unsafe upstream route: %w", err)
+		}
+		hc = d.externalHC
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
@@ -191,8 +236,13 @@ func (d *Dispatcher) DispatchRPC(ctx context.Context, sub *Subscriber, event str
 	req.Header.Set("X-PF-User-Id", strconv.Itoa(sub.UserID))
 	req.Header.Set("X-PF-Username", sub.Username)
 	req.Header.Set("X-PF-Protocol", sub.Protocol)
+	if isInternalGateway && d.pfc != nil {
+		if tok, tErr := d.pfc.ServiceToken(reqCtx); tErr == nil && tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 
-	resp, err := d.client.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("upstream rpc error: %w", err)
 	}

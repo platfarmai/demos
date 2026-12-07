@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/platfarmai/sdk/go/pfauth"
+	"github.com/platfarmai/sdk/go/pfclient"
 	"github.com/platfarmai/sdk/go/pfinertia"
 	"github.com/platfarmai/sdk/go/pform"
 )
@@ -37,9 +38,42 @@ const pfUIHeadHTML = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">` 
 
 var draining atomic.Bool
 
-// requireUser：验签并把身份写入 gin context。
+func gitPulseIdentity(c *gin.Context) (*pfauth.Claims, error) {
+	authz := strings.TrimSpace(c.GetHeader("Authorization"))
+	if authz == "" {
+		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			authz = "Bearer " + strings.TrimSpace(ck)
+		}
+	}
+	return pfauth.Identity(authz, c.GetHeader("X-PF-User-Token"))
+}
+
+func resolveGitPulseTenantID(c *gin.Context, claims *pfauth.Claims) int {
+	if claims != nil && claims.IsSuperAdmin() {
+		if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
+			if v, err := strconv.Atoi(q); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	if claims != nil && claims.TenantId > 0 {
+		return claims.TenantId
+	}
+	return 1
+}
+
+func currentTenantID(c *gin.Context) int {
+	if v, ok := c.Get("tenantId"); ok {
+		if tid, okInt := v.(int); okInt && tid > 0 {
+			return tid
+		}
+	}
+	return 1
+}
+
+// requireUser：验签并把身份与租户写入 gin context。
 func requireUser(c *gin.Context) {
-	claims, err := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	claims, err := gitPulseIdentity(c)
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
@@ -47,6 +81,7 @@ func requireUser(c *gin.Context) {
 	c.Set("userId", strconv.Itoa(claims.UserId))
 	c.Set("username", claims.Username)
 	c.Set("role", claims.Role)
+	c.Set("tenantId", resolveGitPulseTenantID(c, claims))
 	c.Next()
 }
 
@@ -70,13 +105,18 @@ func buildRouter(db *pgxpool.Pool, ai *aiClient) *gin.Engine {
 	})
 
 	r.GET(mount+"/me", func(c *gin.Context) {
-		claims, err := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+		claims, err := gitPulseIdentity(c)
 		if err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"service": "svc-gitpulse", "userId": claims.UserId,
-			"username": claims.Username, "role": claims.Role})
+		c.JSON(http.StatusOK, gin.H{
+			"service":  "svc-gitpulse",
+			"userId":   claims.UserId,
+			"username": claims.Username,
+			"role":     claims.Role,
+			"tenantId": resolveGitPulseTenantID(c, claims),
+		})
 	})
 
 	api := r.Group(mount, requireUser)
@@ -124,6 +164,9 @@ func main() {
 	defer db.Close()
 
 	ai := newAIClient()
+	if pfCli == nil {
+		pfCli = pfclient.FromEnv()
+	}
 	if ai.enabled() {
 		log.Printf("AI enabled: model=%s", ai.model)
 	} else {
@@ -172,8 +215,9 @@ func mountConsole(r *gin.Engine, db *pgxpool.Pool) {
 	engine.MountStatic(r)
 
 	renderConsole := func(c *gin.Context) {
-		claims, authErr := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+		claims, authErr := gitPulseIdentity(c)
 		tab := c.DefaultQuery("tab", "overview")
+		tid := resolveGitPulseTenantID(c, claims)
 
 		engine.Render(c, "Console", pfinertia.Props{
 			"initialTab": tab,
@@ -186,17 +230,18 @@ func mountConsole(r *gin.Engine, db *pgxpool.Pool) {
 					"userId":   claims.UserId,
 					"username": claims.Username,
 					"role":     claims.Role,
+					"tenantId": tid,
 				}, nil
 			}),
 			"initialRepos": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
 				if authErr != nil || claims == nil {
 					return nil, nil
 				}
-				repos, err := loadRepos(ctx.Request.Context(), db, false)
+				repos, err := loadReposForTenant(ctx.Request.Context(), db, tid, false)
 				if err != nil || repos == nil {
 					return []Repo{}, nil
 				}
-				return repos, nil
+				return redactRepos(repos), nil
 			}),
 		})
 	}

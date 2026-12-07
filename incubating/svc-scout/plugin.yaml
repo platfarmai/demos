@@ -25,11 +25,12 @@ auth:
 permissions:
   needs_identity: true
   calls:
+    - svc-audit:write
+  optional_calls:
     - svc-rag:rag.write
     - svc-io:io.write
     - svc-ai:call
     - svc-realtime:publish
-    - svc-audit:write
 
 limits:
   rate_per_minute: 600

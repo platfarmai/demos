@@ -160,6 +160,7 @@ func handleMCPRPC(c *gin.Context, db *gorm.DB, pfc *pfclient.Client, claims *pfa
 		out, err := executeMeshTask(requestContextWithTrace(c), db, pfc, ExecuteTaskInput{
 			TenantID:      tenantID,
 			UserID:        claims.UserId,
+			RequesterRole: claims.Role,
 			Actor:         actorLabel(claims),
 			RawUserToken:  extractRawUserToken(c, claims),
 			AgentID:       agentID,

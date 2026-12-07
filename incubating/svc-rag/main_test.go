@@ -378,3 +378,110 @@ func TestOpenAIEmbedderFallbackAndDocDeleteLifecycle(t *testing.T) {
 	}
 }
 
+func TestSourceURLIdempotentUpsertAndSuperAdminTenantOverride(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	kr := setupTestKeyRing(t)
+
+	superAdminTok := kr.mintUserJWT(t, 1, "root", "admin", 0)
+	tenant101AdminTok := kr.mintUserJWT(t, 10, "t101admin", "admin", 101)
+	tenant202AdminTok := kr.mintUserJWT(t, 20, "t202admin", "admin", 202)
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initRagDB(db); err != nil {
+		t.Fatal(err)
+	}
+	r := newRouter(db)
+
+	wCol := doJSONReq(t, r, http.MethodPost, "/api/rag/collections", tenant101AdminTok, map[string]any{
+		"name":         "Scout 资讯同步知识库",
+		"chunkSize":    160,
+		"chunkOverlap": 25,
+		"embedMode":    "local-hash",
+	})
+	if wCol.Code != http.StatusCreated {
+		t.Fatalf("create collection failed: %d %s", wCol.Code, wCol.Body.String())
+	}
+	var colOut struct {
+		Collection RagCollection `json:"collection"`
+	}
+	_ = json.Unmarshal(wCol.Body.Bytes(), &colOut)
+	colID := colOut.Collection.ID
+
+	// 1. First ingest with sourceUrl -> 201 Created, upserted=false
+	wV1 := doJSONReq(t, r, http.MethodPost, "/api/rag/collections/1/documents", tenant101AdminTok, map[string]any{
+		"title":     "Release Note v1",
+		"sourceUrl": "https://platfarm.ai/blog/agent-mesh-release",
+		"content":   "Legacy alpha codename OBSIDIAN_V1_DEPRECATED was used in early prototypes before zero-sidecar Agent Mesh.",
+	})
+	if wV1.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on first sourceUrl ingest, got %d: %s", wV1.Code, wV1.Body.String())
+	}
+	var v1Resp struct {
+		Document RagDocument `json:"document"`
+		Upserted bool        `json:"upserted"`
+	}
+	_ = json.Unmarshal(wV1.Body.Bytes(), &v1Resp)
+	if v1Resp.Upserted {
+		t.Fatalf("expected upserted=false on initial insert")
+	}
+
+	// 2. Second ingest of the SAME sourceUrl with revised content -> 200 OK, upserted=true, replaces old chunks without duplicating!
+	wV2 := doJSONReq(t, r, http.MethodPost, "/api/rag/collections/1/documents", tenant101AdminTok, map[string]any{
+		"title":     "Release Note v2 (Updated)",
+		"sourceUrl": "https://platfarm.ai/blog/agent-mesh-release",
+		"content":   "Production release SAPPHIRE_V2_GA introduces MCP Streamable HTTP and HITL budget guardrails across all tenants.",
+	})
+	if wV2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on idempotent sourceUrl upsert, got %d: %s", wV2.Code, wV2.Body.String())
+	}
+	var v2Resp struct {
+		Document   RagDocument `json:"document"`
+		ChunkCount int         `json:"chunkCount"`
+		Upserted   bool        `json:"upserted"`
+	}
+	_ = json.Unmarshal(wV2.Body.Bytes(), &v2Resp)
+	if !v2Resp.Upserted || v2Resp.Document.ID != v1Resp.Document.ID || v2Resp.Document.Title != "Release Note v2 (Updated)" {
+		t.Fatalf("expected in-place document upsert keeping same ID, got v1=%+v v2=%+v", v1Resp.Document, v2Resp)
+	}
+
+	// Verify docCount == 1 and chunkCount == v2Resp.ChunkCount (zero duplicate docs or stale chunks!)
+	wCols := doJSONReq(t, r, http.MethodGet, "/api/rag/collections", tenant101AdminTok, nil)
+	var colsList struct {
+		Collections []RagCollection `json:"collections"`
+	}
+	_ = json.Unmarshal(wCols.Body.Bytes(), &colsList)
+	if len(colsList.Collections) != 1 || colsList.Collections[0].DocCount != 1 || colsList.Collections[0].ChunkCount != v2Resp.ChunkCount {
+		t.Fatalf("expected docCount=1 and chunkCount=%d after upsert, got %+v", v2Resp.ChunkCount, colsList.Collections)
+	}
+
+	// Querying old token OBSIDIAN_V1_DEPRECATED must return zero matching content; querying SAPPHIRE_V2_GA must hit!
+	wQueryNew := doJSONReq(t, r, http.MethodPost, "/api/rag/query", tenant101AdminTok, map[string]any{
+		"collectionId": colID,
+		"query":        "SAPPHIRE_V2_GA MCP Streamable HTTP",
+	})
+	if wQueryNew.Code != http.StatusOK || !strings.Contains(wQueryNew.Body.String(), "SAPPHIRE_V2_GA") || strings.Contains(wQueryNew.Body.String(), "OBSIDIAN_V1_DEPRECATED") {
+		t.Fatalf("expected updated chunk hit without stale v1 chunk, got %s", wQueryNew.Body.String())
+	}
+
+	// 3. Cross-tenant ?tenantId= override guard: Tenant 202 Admin blocked (403), Platform Superadmin allowed (200)
+	wHijack := doJSONReq(t, r, http.MethodGet, "/api/rag/collections?tenantId=101", tenant202AdminTok, nil)
+	if wHijack.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant 202 admin overrides ?tenantId=101, got %d %s", wHijack.Code, wHijack.Body.String())
+	}
+	wHijackQuery := doJSONReq(t, r, http.MethodPost, "/api/rag/query?tenantId=101", tenant202AdminTok, map[string]any{
+		"collectionId": colID,
+		"query":        "SAPPHIRE_V2_GA",
+	})
+	if wHijackQuery.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant 202 admin queries ?tenantId=101, got %d %s", wHijackQuery.Code, wHijackQuery.Body.String())
+	}
+
+	wSuper := doJSONReq(t, r, http.MethodGet, "/api/rag/collections?tenantId=101", superAdminTok, nil)
+	if wSuper.Code != http.StatusOK || !strings.Contains(wSuper.Body.String(), "Scout 资讯同步知识库") {
+		t.Fatalf("expected 200 for platform superadmin ?tenantId=101 inspection, got %d %s", wSuper.Code, wSuper.Body.String())
+	}
+}
+

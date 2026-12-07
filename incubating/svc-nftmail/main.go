@@ -151,10 +151,27 @@ func effectiveTenantID(claims *pfauth.Claims) int {
 }
 
 func canOverrideTenant(claims *pfauth.Claims) bool {
-	if claims == nil {
-		return false
+	return claims != nil && claims.IsSuperAdmin()
+}
+
+func extractUserAccessToken(c *gin.Context) string {
+	if obo := strings.TrimSpace(c.GetHeader("X-PF-User-Token")); obo != "" {
+		return obo
 	}
-	return claims.Role == "admin" || claims.TokenType == "service"
+	authz := strings.TrimSpace(c.GetHeader("Authorization"))
+	if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+		raw := strings.TrimSpace(authz[7:])
+		if cl, err := pfauth.Verify(raw); err == nil && cl != nil && cl.TokenType == "access" {
+			return raw
+		}
+	}
+	if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+		raw := strings.TrimSpace(ck)
+		if cl, err := pfauth.Verify(raw); err == nil && cl != nil && cl.TokenType == "access" {
+			return raw
+		}
+	}
+	return ""
 }
 
 func resolveTenantID(c *gin.Context, claims *pfauth.Claims, bodyTenantID int) int {
@@ -175,6 +192,9 @@ func tenantContext(c *gin.Context, tenantID int) context.Context {
 	ctx := c.Request.Context()
 	if reqID := strings.TrimSpace(c.GetHeader("X-Request-Id")); reqID != "" {
 		ctx = pfclient.WithRequestID(ctx, reqID)
+	}
+	if ut := extractUserAccessToken(c); ut != "" {
+		ctx = pfclient.WithUserToken(ctx, ut)
 	}
 	return pform.WithTenantID(ctx, tenantID)
 }
@@ -328,7 +348,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 
 		var encPubKey, encKeyAlg, ensName string
 		if resolved.ResolvedWallet != "" {
-			if ident, iErr := rp.identities.FirstWhere(ctx, "wallet_address = ?", resolved.ResolvedWallet); iErr == nil && ident != nil {
+			if ident, iErr := rp.identities.FirstWhere(ctx, "wallet_address = ? AND verified_via IN ?", resolved.ResolvedWallet, verifiedIdentitySources); iErr == nil && ident != nil {
 				encPubKey = ident.EncPublicKey
 				encKeyAlg = ident.EncKeyAlg
 				ensName = ident.ENSName
@@ -511,9 +531,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		}
 		tid := resolveTenantID(c, claims, 0)
 		ctx := tenantContext(c, tid)
-		items, lErr := rp.identities.All(ctx, func(q *gorm.DB) *gorm.DB {
-			return q.Where("user_id = ?", claims.UserId).Order("id ASC")
-		})
+		items, lErr := listVerifiedUserIdentities(ctx, rp, pfc, tid, claims.UserId)
 		if lErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": lErr.Error()})
 			return
@@ -599,7 +617,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		tid := resolveTenantID(c, claims, 0)
 		ctx := tenantContext(c, tid)
 
-		verifiedVia := "jwt"
+		verifiedVia := ""
 		if strings.TrimSpace(in.Signature) != "" {
 			msgToVerify := in.SignedMessage
 			if strings.TrimSpace(in.Nonce) != "" {
@@ -619,17 +637,33 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				return
 			}
 			verifiedVia = "signature"
+		} else {
+			for _, sso := range fetchSSOUserWallets(ctx, pfc, claims.UserId) {
+				if normalizeOwnerString(sso.Canonical) == normalizeOwnerString(canonical) {
+					verifiedVia = "pf_auth_sso"
+					break
+				}
+			}
+			if verifiedVia == "" {
+				c.JSON(http.StatusUnauthorized, gin.H{
+					"error":   "wallet_signature_required",
+					"code":    "wallet_signature_required",
+					"message": "cryptographic wallet signature (EIP-191 / Ed25519) or platform/auth SSO bound wallet is required",
+				})
+				return
+			}
 		}
 
 		existing, fErr := rp.identities.FirstWhere(ctx, "wallet_address = ?", canonical)
 		if fErr == nil && existing != nil {
-			if existing.UserID != claims.UserId && claims.Role != "admin" {
+			if existing.UserID != claims.UserId && !claims.IsSuperAdmin() {
 				c.JSON(http.StatusConflict, gin.H{"error": "wallet address is already bound to another user in this tenant"})
 				return
 			}
 			updates := map[string]any{
 				"display_address": display,
 				"chain_family":    cf,
+				"verified_via":    verifiedVia,
 			}
 			if strings.TrimSpace(in.ENSName) != "" {
 				updates["ens_name"] = strings.ToLower(strings.TrimSpace(in.ENSName))
@@ -637,9 +671,6 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			if canonicalPubSPKI != "" {
 				updates["enc_public_key"] = canonicalPubSPKI
 				updates["enc_key_alg"] = "ECDH-P256-SPKI"
-			}
-			if verifiedVia == "signature" {
-				updates["verified_via"] = "signature"
 			}
 			if uErr := rp.identities.Updates(ctx, existing.ID, updates); uErr != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": uErr.Error()})
@@ -764,8 +795,12 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 					return
 				}
 			} else {
-				ident, iErr := rp.identities.FirstWhere(ctx, "user_id = ? AND wallet_address = ?", claims.UserId, resolved.CanonicalHandle)
-				if iErr != nil || ident == nil {
+				walletMap, iErr := verifiedWalletSetForUser(ctx, rp, pfc, claims.UserId)
+				if iErr != nil || len(walletMap) == 0 {
+					c.JSON(http.StatusForbidden, gin.H{"error": "must bind wallet before configuring its policy"})
+					return
+				}
+				if _, okW := walletMap[normalizeOwnerString(resolved.CanonicalHandle)]; !okW {
 					c.JSON(http.StatusForbidden, gin.H{"error": "must bind wallet before configuring its policy"})
 					return
 				}
@@ -905,17 +940,17 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		senderTenantID := effectiveTenantID(claims)
 		senderCtx := tenantContext(c, senderTenantID)
 
-		// Resolve sender wallet from bound identities (in sender's tenant) or cryptographic signature
+		// Resolve sender wallet from verified bound/SSO identities (in sender's tenant) or cryptographic signature
 		senderWallet := strings.TrimSpace(in.FromWallet)
 		senderChainFamily := ""
 		if senderWallet == "" {
-			firstIdent, fErr := rp.identities.FirstWhere(senderCtx, "user_id = ?", claims.UserId)
-			if fErr != nil || firstIdent == nil {
+			verifiedList, fErr := listVerifiedUserIdentities(senderCtx, rp, pfc, senderTenantID, claims.UserId)
+			if fErr != nil || len(verifiedList) == 0 {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "no bound sender wallet found; bind a wallet identity or specify fromWallet"})
 				return
 			}
-			senderWallet = firstIdent.WalletAddress
-			senderChainFamily = firstIdent.ChainFamily
+			senderWallet = verifiedList[0].WalletAddress
+			senderChainFamily = verifiedList[0].ChainFamily
 		} else {
 			normSender, _, cf, wErr := normalizeWalletAddress(senderWallet, "")
 			if wErr != nil {
@@ -925,9 +960,14 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			senderWallet = normSender
 			senderChainFamily = cf
 
-			// Verify caller either bound this wallet or supplied a valid wallet signature
+			// Verify caller either verified-bound this wallet or supplied a valid wallet signature
 			if strings.TrimSpace(in.SenderSignature) == "" && claims.TokenType != "service" {
-				if ident, iErr := rp.identities.FirstWhere(senderCtx, "user_id = ? AND wallet_address = ?", claims.UserId, senderWallet); iErr != nil || ident == nil {
+				walletMap, iErr := verifiedWalletSetForUser(senderCtx, rp, pfc, claims.UserId)
+				if iErr != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": iErr.Error()})
+					return
+				}
+				if _, okW := walletMap[normalizeOwnerString(senderWallet)]; !okW {
 					c.JSON(http.StatusForbidden, gin.H{"error": "fromWallet is not bound to current user"})
 					return
 				}
@@ -977,7 +1017,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				// Server-assisted ephemeral E2EE sealing for governed MCP agent calls when recipient has public key
 				var recipientPub string
 				if resolved.ResolvedWallet != "" {
-					if ident, iErr := rp.identities.FirstWhere(ctx, "wallet_address = ?", resolved.ResolvedWallet); iErr == nil && ident != nil {
+					if ident, iErr := rp.identities.FirstWhere(ctx, "wallet_address = ? AND verified_via IN ?", resolved.ResolvedWallet, verifiedIdentitySources); iErr == nil && ident != nil {
 						recipientPub = ident.EncPublicKey
 					}
 				}
@@ -1078,6 +1118,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			Folder:                  decision.Folder,
 			PostageCredits:          decision.PostageCredits,
 			PostageStatus:           decision.PostageStatus,
+			PostageHoldID:           decision.PostageHoldID,
 			GatePassed:              decision.GatePassed,
 		}
 
@@ -1092,7 +1133,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		// Resolve live recipient userId (if bound) for svc-realtime targeted SSE/WS notification
 		recipientUserID := 0
 		if resolved.ResolvedWallet != "" {
-			if recIdent, iErr := rp.identities.FirstWhere(ctx, "wallet_address = ?", resolved.ResolvedWallet); iErr == nil && recIdent != nil {
+			if recIdent, iErr := rp.identities.FirstWhere(ctx, "wallet_address = ? AND verified_via IN ?", resolved.ResolvedWallet, verifiedIdentitySources); iErr == nil && recIdent != nil {
 				recipientUserID = recIdent.UserID
 			}
 		}
@@ -1194,10 +1235,8 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			return
 		}
 
-		// Branch B: Personal Bound Wallet Inbox
-		idents, iErr := rp.identities.All(ctx, func(q *gorm.DB) *gorm.DB {
-			return q.Where("user_id = ?", claims.UserId)
-		})
+		// Branch B: Personal Bound Wallet Inbox (merging DB verified identities + platform/auth SSO wallets)
+		idents, iErr := listVerifiedUserIdentities(ctx, rp, pfc, tid, claims.UserId)
 		if iErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": iErr.Error()})
 			return
@@ -1376,8 +1415,8 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			return
 		}
 
-		if sErr := SlashSpamMessage(ctx, rp, msg); sErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
+		if sErr := SlashSpamMessage(ctx, rp, pfc, msg); sErr != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": sErr.Error()})
 			return
 		}
 		recordAuditBestEffort(ctx, pfc, tid, actorLabel(claims), "nftmail.message.spam", msg.MessageUID, fmt.Sprintf("postage=%d status=%s", msg.PostageCredits, msg.PostageStatus), c.ClientIP())
@@ -1396,9 +1435,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"identities": pfinertia.LazyOnVisit(func(gc *gin.Context) (any, error) {
 				ctx := tenantContext(gc, tid)
-				return rp.identities.All(ctx, func(q *gorm.DB) *gorm.DB {
-					return q.Where("user_id = ?", claims.UserId).Order("id ASC")
-				})
+				return listVerifiedUserIdentities(ctx, rp, pfc, tid, claims.UserId)
 			}),
 			"collections": pfinertia.LazyOnVisit(func(gc *gin.Context) (any, error) {
 				ctx := tenantContext(gc, tid)
@@ -1417,9 +1454,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			}),
 			"walletMessages": pfinertia.LazyOnVisit(func(gc *gin.Context) (any, error) {
 				ctx := tenantContext(gc, tid)
-				idents, err := rp.identities.All(ctx, func(q *gorm.DB) *gorm.DB {
-					return q.Where("user_id = ?", claims.UserId)
-				})
+				idents, err := listVerifiedUserIdentities(ctx, rp, pfc, tid, claims.UserId)
 				if err != nil || len(idents) == 0 {
 					return []MailMessage{}, err
 				}

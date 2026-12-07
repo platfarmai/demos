@@ -40,12 +40,18 @@ flowchart LR
 | **`svc-sub`** | [`incubating/svc-sub`](incubating/svc-sub) | `/api/sub` | Go + Inertia Vue + `pf-ui` | SaaS 商业化套餐订阅与卡密核销插件：内置多档套餐权益、周期续订顺延、批量生成促销兑换码（`PF-XXXX-XXXX`）并联动 `svc-pay` 收单与 `svc-billing` 幂等发点 |
 | **`svc-rag`** | [`incubating/svc-rag`](incubating/svc-rag) | `/api/rag` | Go + Inertia Vue + `pf-ui` | 企业多租户知识库与混合检索插件：智能段落切片、双模 Embedding（`svc-ai` + 零依赖本地特征投影）与 BM25 × Vector RRF 混合召回 |
 | **`svc-scout`** | [`incubating/svc-scout`](incubating/svc-scout) | `/api/scout` | Go + Readability/RSS + `pf-ui` | 外部情报侦察与资讯提纯插件：HTML 降噪转 Clean Markdown、RSS/Sitemap/八爪鱼式列表→详情流水线、`robots.txt` 与配额合规护栏、可选 SPA 浏览器渲染桥接，自动同步 `svc-rag` 与 `svc-mesh` |
-| **`svc-realtime`** | [`incubating/svc-realtime`](incubating/svc-realtime) | `/api/realtime` | Go + SSE/WebSocket + `pf-ui` | 零依赖实时推送网关插件：浏览器 SSE + RFC 6455 WebSocket 双协议长连接、`Last-Event-ID` 断线补偿回放与 Redis Pub/Sub 跨机广播 |
+| **`svc-realtime`** | [`incubating/svc-realtime`](incubating/svc-realtime) | `/api/realtime` | Go + SSE/WS/TCP/gRPC/QUIC + `pf-ui` | 统一多协议长连接与实时网关插件：一套多租户 Hub 承载 SSE、全双工 WebSocket、TCP、gRPC 与 QUIC，支持房间 Presence、上行 RPC 与 Redis 跨机广播 |
+| **`svc-edge`** | [`incubating/svc-edge`](incubating/svc-edge) | `/api/edge` | Go + WSS Multiplexer + `pf-ui` | 零 VPN 异地边缘算力反向连接器插件：单一标准 HTTPS/WSS 443 出站多路复用流（免虚拟网卡特权、零 UDP 打洞告警、仅代理显式绑定本机端口防横向渗透） |
 | **`svc-io`** | [`incubating/svc-io`](incubating/svc-io) | `/api/io` | Go + Native XLSX/CSV + `pf-ui` | 异步批量导入导出插件：两阶段租约后台队列、零 CGO 原生 `.xlsx`/防乱码 CSV/JSONL 编解码，深度联动 `svc-file` 预签名归档与失败行报告下载 |
 | **`svc-crypto`** | [`incubating/svc-crypto`](incubating/svc-crypto) | `/api/crypto` | Go + WebCrypto + `pf-ui` | 双向接口加密通信与防重放隧道插件：ECDH P-256 / PSK 动态协商、全密文网关代理（隐藏真实 URL 与参数，目标服务零改代码）与平滑密钥轮换 |
 | **`svc-chain`** | [`incubating/svc-chain`](incubating/svc-chain) | `/api/chain` | Go + Multi-RPC + `pf-ui` | 100% 非托管多链 RPC 熔断容灾池（EVM & Solana）、纯 Go ABI `ownerOf`/`balanceOf`/ENS 域名解析与防分叉回滚（Reorg-Safe）合约事件监听器 |
 | **`svc-nftmail`** | [`incubating/svc-nftmail`](incubating/svc-nftmail) | `/api/nftmail` | Go + ECDH E2EE + `pf-ui` | NFT 身份动态路由与端到端加密邮箱插件：资产即收件地址（随链上 `ownerOf` 自动移交新持有人）、持仓防垃圾门禁与质押邮资（认可退还 / 垃圾罚没） |
 | **`svc-dex`** | [`incubating/svc-dex`](incubating/svc-dex) | `/api/dex` | Go + EIP-712 CLOB + `pf-ui` | 非托管多跳 AMM 最优闪兑聚合路由 + 零 Gas 费 EIP-712 / Solana 链下签名限价单与 NFT 订单簿，输出未签名原子交割 Calldata 并接入 `svc-mesh` 审批闸门 |
+| **`svc-domains`** | [`incubating/svc-domains`](incubating/svc-domains) | `/api/domains` | Go + Inertia Vue + `pf-ui` | 多租户自定义域名与站点插件：Cloudflare for SaaS TLS 全自动签发、Host 解析与主题/SEO 配置，凭据动态托管于 `svc-config` |
+| **`svc-catalog`** | [`incubating/svc-catalog`](incubating/svc-catalog) | `/api/catalog` | Go + Inertia Vue + `pf-ui` | 通用商品目录与锁价插件：Micros 零浮点价格、阶梯折扣、HMAC-SHA256 限时报价、防超卖库存预占，并联动 `svc-scout` 采集、`svc-io`/`svc-file` 批量导入导出与 `svc-pay` 结账 |
+| **`svc-connect`** | [`incubating/svc-connect`](incubating/svc-connect) | `/api/connect` | Go + Inertia Vue + `pf-ui` | 第三方平台统一连接器（微信公众号 / 企业微信 / 飞书 / Discord）：从 `svc-config` 零落库读取凭证、并发单飞分布式 Token 共享、单入口 Webhook 验签解密与按事件扇出、40001 自动重试代理及菜单/模板推送/飞书卡片等通用动作 |
+| **`svc-relay`** | [`incubating/svc-relay`](incubating/svc-relay) | `/api/relay` | Go + Inertia Vue + `pf-ui` | 全渠道消息中转台插件：基于 `svc-connect` 统一接入微信客服、飞书机器人、Discord 机器人与可嵌入 Web LiveChat（`widget.js` + `svc-realtime`），支持去重归档与可配置下游转发规则 |
+| **`svc-desk`** | [`incubating/svc-desk`](incubating/svc-desk) | `/api/desk` | Go + Inertia Vue + `pf-ui` | 全渠道客服座席与 SLA 履约工单台：座席状态/技能组自动路由与抢单池、经 `svc-relay` 统一回复、`svc-rag`/`svc-ai` 副驾驶草稿、`svc-file` 凭证门禁、访客令牌追踪与 `svc-pay` 按比例退款（含 `svc-mesh` HITL 审批） |
 | **`svc-gitpulse`** | [`incubating/svc-gitpulse`](incubating/svc-gitpulse) | `/api/gitpulse` | Go + Inertia Vue + `pf-ui` | GitHub 仓库提交定时轮询、提交规范检查、Issue 修复周期关联与 AI 中文研发日报/周报 |
 | **`svc-vision`** | [`incubating/svc-vision`](incubating/svc-vision) | `/api/vision` | Go + Vue 3 + FFmpeg/ONVIF | 安防视频监控插件：ONVIF/RTSP 摄像机发现与接入、FFmpeg 录像切片、HLS 实时流、告警与 S3 归档 |
 
@@ -91,12 +97,18 @@ incubating/
   svc-sub/               SaaS 商业化套餐订阅、周期权益与批量卡密兑换插件
   svc-rag/               企业多租户知识库、智能切片与 BM25 × Vector 混合检索插件
   svc-scout/             合规外部情报侦察、RSS/列表→详情流水线与 Clean Markdown 提纯插件
-  svc-realtime/          SSE + RFC 6455 WebSocket 实时推送网关插件（含 Redis 跨机广播）
+  svc-realtime/          多协议（SSE/WS/TCP/gRPC/QUIC）长连接与实时推送网关插件
+  svc-edge/              零 VPN 异地边缘算力 443 WSS 反向多路复用连接器插件
   svc-io/                异步批量导入导出中心插件（原生 .xlsx/CSV/JSONL + 联动 svc-file 归档）
   svc-crypto/            双向接口加密通信与防重放全密文隧道插件（ECDH P-256 + AES-256-GCM）
   svc-chain/             非托管多链 RPC 容灾池、ABI 资产核验与 Reorg-Safe 事件索引底座
   svc-nftmail/           NFT 身份动态路由、持仓防垃圾门禁与端到端加密邮箱插件
   svc-dex/               非托管多链闪兑聚合路由与 EIP-712 零 Gas 链下签名订单簿插件
+  svc-domains/           多租户自定义域名、Cloudflare for SaaS TLS 自动化与 Host 解析插件
+  svc-catalog/           通用 SKU 目录、Micros 报价锁价、原子库存预占、采集与批量导入导出插件
+  svc-connect/           微信/企微/飞书/Discord 统一连接器（svc-config 凭证共享 + 单飞 Token + Webhook 扇出）
+  svc-relay/             全渠道消息中转台（微信客服 / 飞书 / Discord / Web LiveChat 统一收发与转发）
+  svc-desk/              全渠道客服座席、AI 副驾驶与 SLA 履约工单台（凭证门禁 + 访客追踪 + 按比例退款）
   svc-gitpulse/          研发效能与提交分析插件（孵化中）
   svc-vision/            ONVIF/RTSP 视频监控插件（孵化中）
 graduated/

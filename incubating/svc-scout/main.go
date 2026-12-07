@@ -240,6 +240,36 @@ func effectiveTenantID(claims *pfauth.Claims) int {
 	return 1
 }
 
+// canOverrideTenant restricts cross-tenant ?tenantId= overrides strictly to Platform Superadmin
+// (role=="admin" && tenantId==0) or non-OBO internal service tokens.
+func canOverrideTenant(claims *pfauth.Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.IsSuperAdmin() {
+		return true
+	}
+	return claims.TokenType == "service" && claims.CallerSvc == ""
+}
+
+func resolveTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
+	own := effectiveTenantID(claims)
+	raw := strings.TrimSpace(c.Query("tenantId"))
+	if raw == "" {
+		return own, true
+	}
+	qTid, err := strconv.Atoi(raw)
+	if err != nil || qTid <= 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+		return 0, false
+	}
+	if !canOverrideTenant(claims) && qTid != own {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-tenant override requires platform superadmin"})
+		return 0, false
+	}
+	return qTid, true
+}
+
 func actorName(claims *pfauth.Claims) string {
 	if claims == nil {
 		return ""
@@ -430,14 +460,23 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
 		}
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"service":                 "svc-scout",
 			"userId":                  claims.UserId,
 			"username":                claims.Username,
 			"role":                    claims.Role,
-			"tenantId":                effectiveTenantID(claims),
+			"tenantId":                tenantID,
 			"svc":                     claims.Svc,
 			"browserWorkerConfigured": engine.browserWorkerURL() != "",
+			"capabilities": gin.H{
+				"rag":      pfc.IsCapabilityAvailable(c.Request.Context(), "/api/rag"),
+				"io":       pfc.IsCapabilityAvailable(c.Request.Context(), "/api/io"),
+				"realtime": pfc.IsCapabilityAvailable(c.Request.Context(), "/api/realtime"),
+			},
 		})
 	})
 
@@ -478,7 +517,10 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			dailyLimit = 100
 		}
 
-		tenantID := effectiveTenantID(claims)
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		oboCtx := requestContextWithOBO(c, claims)
 		doc, fErr := engine.FetchAndExtract(oboCtx, FetchOptions{
 			TargetURL:         in.URL,
@@ -541,7 +583,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 		if !ok {
 			return
 		}
-		tctx := pform.WithTenantID(c.Request.Context(), effectiveTenantID(claims))
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
+		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		sources, sErr := sourceRepo.All(tctx, func(q *gorm.DB) *gorm.DB {
 			return q.Order("id DESC")
 		})
@@ -613,7 +659,10 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			maxItems = 10
 		}
 
-		tenantID := effectiveTenantID(claims)
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		src := ScoutSource{
 			Name:              name,
@@ -662,7 +711,10 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			return
 		}
 
-		tenantID := effectiveTenantID(claims)
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		existing, fErr := sourceRepo.Find(tctx, id)
 		if fErr != nil {
@@ -768,7 +820,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid source id"})
 			return
 		}
-		tctx := pform.WithTenantID(c.Request.Context(), effectiveTenantID(claims))
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
+		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		if err := sourceRepo.Delete(tctx, id); err != nil {
 			if pform.IsNotFound(err) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "source not found"})
@@ -789,7 +845,10 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			c.JSON(http.StatusBadRequest, gin.H{"error": "valid sourceId is required"})
 			return
 		}
-		tenantID := effectiveTenantID(claims)
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		src, fErr := sourceRepo.Find(tctx, sourceID)
 		if fErr != nil {
@@ -856,7 +915,10 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 		if !ok {
 			return
 		}
-		tenantID := effectiveTenantID(claims)
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 
 		var filterSourceID int64
@@ -914,7 +976,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid item id"})
 			return
 		}
-		tctx := pform.WithTenantID(c.Request.Context(), effectiveTenantID(claims))
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
+		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		if err := itemRepo.Delete(tctx, id); err != nil {
 			if pform.IsNotFound(err) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "item not found"})
@@ -931,7 +997,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 		if !ok {
 			return
 		}
-		prefix := fmt.Sprintf("%d:", effectiveTenantID(claims))
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
+		prefix := fmt.Sprintf("%d:", tenantID)
 		var quotas []ScoutQuota
 		if err := db.WithContext(c.Request.Context()).
 			Where("quota_key LIKE ?", prefix+"%").
@@ -951,9 +1021,17 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, engines ...*ScoutEngine) *gin.
 		if !ok {
 			return
 		}
-		tenantID := effectiveTenantID(claims)
+		tenantID, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"browserWorkerEnabled": engine.browserWorkerURL() != "",
+			"capabilities": gin.H{
+				"rag":      pfc.IsCapabilityAvailable(c.Request.Context(), "/api/rag"),
+				"io":       pfc.IsCapabilityAvailable(c.Request.Context(), "/api/io"),
+				"realtime": pfc.IsCapabilityAvailable(c.Request.Context(), "/api/realtime"),
+			},
 			"sources": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
 				tctx := pform.WithTenantID(ctx.Request.Context(), tenantID)
 				list, sErr := sourceRepo.All(tctx, func(q *gorm.DB) *gorm.DB {

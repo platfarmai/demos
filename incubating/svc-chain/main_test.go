@@ -698,3 +698,43 @@ func TestReorgSafeEventIndexer(t *testing.T) {
 		t.Fatalf("tenant isolation breach: tenant 2 saw %d events", len(t2Items))
 	}
 }
+
+func TestPlatformDefaultEndpointMutationRequiresSuperAdmin(t *testing.T) {
+	priv, _, router := newTestApp(t)
+	tenantAdminTok := mintAccessJWT(t, priv, 10, "tenant_admin", "admin", 2)
+	superAdminTok := mintAccessJWT(t, priv, 1, "superadmin", "admin", 0)
+
+	listRec, listBody := doJSONReq(t, router, http.MethodGet, "/api/chain/endpoints", tenantAdminTok, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list endpoints failed: %d", listRec.Code)
+	}
+	rows, _ := listBody["data"].([]any)
+	var globalEndpointID int64
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		if int(m["tenantId"].(float64)) == 0 {
+			globalEndpointID = int64(m["id"].(float64))
+			break
+		}
+	}
+	if globalEndpointID == 0 {
+		t.Fatalf("expected seeded tenant_id=0 platform endpoint")
+	}
+
+	// Tenant admin (tenantId=2) must NOT be able to disable or mutate a tenant_id=0 endpoint
+	patchForbidden, _ := doJSONReq(t, router, http.MethodPatch, fmt.Sprintf("/api/chain/endpoints/%d", globalEndpointID), tenantAdminTok, map[string]any{
+		"enabled":  false,
+		"priority": 999,
+	})
+	if patchForbidden.Code != http.StatusForbidden {
+		t.Fatalf("tenant admin PATCH on global endpoint returned %d, want 403", patchForbidden.Code)
+	}
+
+	// Platform superadmin (role=admin, tenantId=0) CAN mutate a tenant_id=0 endpoint
+	patchOK, patchBody := doJSONReq(t, router, http.MethodPatch, fmt.Sprintf("/api/chain/endpoints/%d", globalEndpointID), superAdminTok, map[string]any{
+		"enabled": false,
+	})
+	if patchOK.Code != http.StatusOK || patchBody["enabled"] != false {
+		t.Fatalf("superadmin PATCH on global endpoint failed: %d %v", patchOK.Code, patchBody)
+	}
+}

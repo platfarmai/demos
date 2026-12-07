@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -267,6 +268,28 @@ func marshalAckError(ackID string, errMsg string) []byte {
 	})
 }
 
+func enforceVerifiedClientSender(raw json.RawMessage, userID int, sender string) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		b, _ := json.Marshal(map[string]any{
+			"userId": userID,
+			"sender": sender,
+		})
+		return b
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+			obj["userId"] = userID
+			obj["sender"] = sender
+			if b, mErr := json.Marshal(obj); mErr == nil {
+				return b
+			}
+		}
+	}
+	return raw
+}
+
 func collectTopics(topic string, topics []string) []string {
 	out := make([]string, 0, len(topics)+1)
 	if strings.TrimSpace(topic) != "" {
@@ -319,24 +342,45 @@ func (g *Gateway) HandleClientFrame(ctx context.Context, sub *Subscriber, frame 
 		}), true
 
 	case "publish":
+		isPrivileged := sub.Role == "admin" || sub.IsService
+		canCross := (sub.Role == "admin" && sub.TenantID == 0) || sub.IsService
 		targetTenant := sub.TenantID
 		if frame.TenantID != nil {
-			if *frame.TenantID != sub.TenantID && sub.Role != "admin" && !sub.IsService {
+			if *frame.TenantID != sub.TenantID && !canCross {
 				return marshalAckError(frame.AckID, "cross-tenant publish forbidden"), true
 			}
 			targetTenant = *frame.TenantID
 		}
+
+		cleanTopic := sanitizeSSEField(frame.Topic)
+		targetUserID := frame.UserID
 		sender := sub.Username
 		if sender == "" && sub.UserID > 0 {
 			sender = fmt.Sprintf("user:%d", sub.UserID)
 		}
+
+		dataPayload := frame.Data
+		payloadAlias := frame.Payload
+		if !isPrivileged {
+			if !strings.HasPrefix(cleanTopic, "presence.") && !strings.HasPrefix(cleanTopic, "client.") {
+				return marshalAckError(frame.AckID, "publish forbidden: unprivileged clients may only publish to presence.* or client.* topics"), true
+			}
+			targetTenant = sub.TenantID
+			targetUserID = 0
+			if len(bytes.TrimSpace(dataPayload)) > 0 || len(bytes.TrimSpace(payloadAlias)) == 0 {
+				dataPayload = enforceVerifiedClientSender(dataPayload, sub.UserID, sender)
+			} else {
+				payloadAlias = enforceVerifiedClientSender(payloadAlias, sub.UserID, sender)
+			}
+		}
+
 		res, err := g.PublishEvent(ctx, PublishInput{
 			TenantID: targetTenant,
-			UserID:   frame.UserID,
-			Topic:    frame.Topic,
+			UserID:   targetUserID,
+			Topic:    cleanTopic,
 			Event:    ev,
-			Data:     frame.Data,
-			Payload:  frame.Payload,
+			Data:     dataPayload,
+			Payload:  payloadAlias,
 			Sender:   sender,
 		})
 		if err != nil {

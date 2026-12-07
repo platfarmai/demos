@@ -28,8 +28,9 @@ permissions:
   needs_identity: true
   calls:
     - svc-chain:chain.read
-    - svc-realtime:publish
     - svc-audit:write
+  optional_calls:
+    - svc-realtime:publish
 
 limits:
   rate_per_minute: 1200
@@ -56,7 +57,6 @@ mcp_tools:
     desc: 多链非托管 DEX 聚合询价（支持单跳与两跳 AMM 最优路径搜索、价格冲击与滑点风控测算）
     route: POST /api/dex/swap/quote
     scope: dex.read
-    required_scope: dex.read
     input_schema:
       type: object
       required: [tokenIn, tokenOut, amountIn]
@@ -71,7 +71,6 @@ mcp_tools:
     desc: 查询 EIP-712 / Solana 免 Gas 链下签名限价单与 NFT 挂单盘口深度
     route: GET /api/dex/orders
     scope: dex.read
-    required_scope: dex.read
     input_schema:
       type: object
       properties:
@@ -83,7 +82,6 @@ mcp_tools:
     desc: 构建非托管链上闪兑未签名交易载荷（输出白名单路由合约 Calldata，强制触发人工审批确认）
     route: POST /api/dex/swap/build-tx
     scope: dex.trade
-    required_scope: dex.trade
     approval_required: true
     input_schema:
       type: object
@@ -100,12 +98,12 @@ mcp_tools:
     desc: 原子预留链下签名挂单并编码 fulfillOrder 未签名链上交割交易载荷（强制触发人工审批确认）
     route: POST /api/dex/orders/:id/match
     scope: dex.trade
-    required_scope: dex.trade
     approval_required: true
     input_schema:
       type: object
-      required: [taker]
+      required: [id, taker]
       properties:
+        id: { type: integer, description: "待撮合挂单 ID" }
         taker: { type: string, description: "吃单方非托管钱包地址" }
 
 admin_ui:

@@ -93,7 +93,12 @@ type mockCluster struct {
 	nftOwners      map[string]string
 	tokenBalances  map[string]string
 	ensRecords     map[string]string
+	ssoIdentities  map[int][]pfclient.ExternalIdentity
 	walletCredits  map[int]int64
+	heldCredits    map[int]int64
+	holdsEnabled   bool
+	holds          map[string]*pfclient.BillingHold
+	nextHoldSeq    int64
 	chargeHistory  []pfclient.LedgerMutationRequest
 	topupHistory   []pfclient.LedgerMutationRequest
 	s3Objects      map[int64][]byte
@@ -109,12 +114,35 @@ func newMockCluster(t *testing.T) *mockCluster {
 		nftOwners:     make(map[string]string),
 		tokenBalances: make(map[string]string),
 		ensRecords:    make(map[string]string),
+		ssoIdentities: make(map[int][]pfclient.ExternalIdentity),
 		walletCredits: make(map[int]int64),
+		heldCredits:   make(map[int]int64),
+		holds:         make(map[string]*pfclient.BillingHold),
 		s3Objects:     make(map[int64][]byte),
 		nextFileID:    1000,
 	}
 
 	mux := http.NewServeMux()
+
+	// platform/auth: GET /auth/identities (OBO X-PF-User-Token)
+	mux.HandleFunc("/auth/identities", func(w http.ResponseWriter, r *http.Request) {
+		ut := strings.TrimSpace(r.Header.Get("X-PF-User-Token"))
+		if ut == "" {
+			if authz := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authz, "Bearer ") {
+				ut = strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+			}
+		}
+		cl, err := pfauth.Verify(ut)
+		if err != nil || cl == nil || cl.UserId <= 0 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "missing valid user token"})
+			return
+		}
+		mc.mu.RLock()
+		list := append([]pfclient.ExternalIdentity(nil), mc.ssoIdentities[cl.UserId]...)
+		mc.mu.RUnlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"identities": list})
+	})
 
 	// svc-chain: ownerOf
 	mux.HandleFunc("/api/chain/query/owner-of", func(w http.ResponseWriter, r *http.Request) {
@@ -173,6 +201,100 @@ func newMockCluster(t *testing.T) *mockCluster {
 			Chain:    req.Chain,
 			Address:  addr,
 			Resolved: true,
+		})
+	})
+
+	// svc-billing: two-phase holds (/api/billing/holds, /release, /capture)
+	mux.HandleFunc("/api/billing/holds", func(w http.ResponseWriter, r *http.Request) {
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		if !mc.holdsEnabled {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "holds_disabled"})
+			return
+		}
+		var req pfclient.BillingCreateHoldRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cur := mc.walletCredits[req.TenantID]
+		if cur < req.Amount {
+			w.WriteHeader(http.StatusPaymentRequired)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "insufficient credits"})
+			return
+		}
+		mc.nextHoldSeq++
+		holdNo := fmt.Sprintf("hld_%d", mc.nextHoldSeq)
+		mc.walletCredits[req.TenantID] = cur - req.Amount
+		mc.heldCredits[req.TenantID] += req.Amount
+		h := &pfclient.BillingHold{
+			ID:              mc.nextHoldSeq,
+			HoldNo:          holdNo,
+			TenantID:        req.TenantID,
+			IdempotencyKey:  req.IdempotencyKey,
+			Amount:          req.Amount,
+			RemainingAmount: req.Amount,
+			Status:          "held",
+			TargetTenantID:  req.TargetTenantID,
+			Reason:          req.Reason,
+		}
+		mc.holds[holdNo] = h
+		_ = json.NewEncoder(w).Encode(pfclient.BillingHoldResult{
+			OK:          true,
+			Balance:     mc.walletCredits[req.TenantID],
+			HeldBalance: mc.heldCredits[req.TenantID],
+			Hold:        *h,
+		})
+	})
+
+	mux.HandleFunc("/api/billing/holds/", func(w http.ResponseWriter, r *http.Request) {
+		trimmed := strings.TrimPrefix(r.URL.Path, "/api/billing/holds/")
+		parts := strings.Split(trimmed, "/")
+		if len(parts) != 2 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		holdNo, action := parts[0], parts[1]
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		h, ok := mc.holds[holdNo]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "hold not found"})
+			return
+		}
+		switch action {
+		case "release":
+			if h.Status == "held" {
+				mc.heldCredits[h.TenantID] -= h.RemainingAmount
+				mc.walletCredits[h.TenantID] += h.RemainingAmount
+				h.ReleasedAmount = h.RemainingAmount
+				h.RemainingAmount = 0
+				h.Status = "released"
+			}
+		case "capture":
+			var req pfclient.BillingCaptureHoldRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if h.Status == "held" {
+				mc.heldCredits[h.TenantID] -= h.RemainingAmount
+				target := h.TargetTenantID
+				if target == 0 && req.TargetTenantID > 0 {
+					target = req.TargetTenantID
+				}
+				if target > 0 {
+					mc.walletCredits[target] += h.RemainingAmount
+				}
+				h.CapturedAmount = h.RemainingAmount
+				h.RemainingAmount = 0
+				h.Status = "captured"
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(pfclient.BillingHoldResult{
+			OK:          true,
+			Balance:     mc.walletCredits[h.TenantID],
+			HeldBalance: mc.heldCredits[h.TenantID],
+			Hold:        *h,
 		})
 	})
 
@@ -325,6 +447,16 @@ func (mc *mockCluster) setENS(name, address string) {
 	mc.ensRecords[strings.ToLower(name)] = address
 }
 
+func (mc *mockCluster) addSSOIdentity(userID int, provider, externalID string) {
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	mc.ssoIdentities[userID] = append(mc.ssoIdentities[userID], pfclient.ExternalIdentity{
+		UserID:     userID,
+		Provider:   provider,
+		ExternalID: externalID,
+	})
+}
+
 func (mc *mockCluster) setCredits(tenantID int, credits int64) {
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
@@ -469,7 +601,9 @@ func TestDynamicNFTOwnershipTransferAndE2EE(t *testing.T) {
 		t.Fatalf("generate bob keypair: %v", err)
 	}
 
-	// Bind Alice's wallet (0xAlice) & Bob's wallet (0xBob) & Sender's EVM wallet
+	// Bind Alice's wallet (0xAlice) & Bob's wallet (0xBob) via platform/auth SSO bridge & Sender's EVM wallet via EIP-191 signature
+	env.mock.addSSOIdentity(101, "web3_evm", aliceWallet)
+	env.mock.addSSOIdentity(102, "web3_evm", bobWallet)
 	if code, resp, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/identities", aliceTok, map[string]any{
 		"walletAddress": aliceWallet,
 		"chainFamily":   "evm",
@@ -485,13 +619,15 @@ func TestDynamicNFTOwnershipTransferAndE2EE(t *testing.T) {
 		t.Fatalf("bind bob identity failed: %d %v", code, resp)
 	}
 
-	_, senderWallet, err := signEVMPersonalMessage(senderPriv, []byte("init"))
+	senderBindSig, senderWallet, err := signEVMPersonalMessage(senderPriv, []byte("bind-sender-wallet"))
 	if err != nil {
 		t.Fatalf("derive sender wallet: %v", err)
 	}
 	if code, resp, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/identities", senderTok, map[string]any{
 		"walletAddress": senderWallet,
 		"chainFamily":   "evm",
+		"signedMessage": "bind-sender-wallet",
+		"signature":     senderBindSig,
 	}); code != http.StatusCreated {
 		t.Fatalf("bind sender identity failed: %d %v", code, resp)
 	}
@@ -673,6 +809,10 @@ func TestTokenGatedAndPostageEscrowLifecycle(t *testing.T) {
 	)
 
 	recPub, _, _ := GenerateP256KeyPair()
+	env.mock.addSSOIdentity(201, "web3_evm", recipientWallet)
+	env.mock.addSSOIdentity(202, "web3_evm", vipWallet)
+	env.mock.addSSOIdentity(203, "web3_evm", brokeWallet)
+	env.mock.addSSOIdentity(204, "web3_evm", strangerWallet)
 	for _, item := range []struct {
 		tok    string
 		wallet string
@@ -814,6 +954,7 @@ func TestENSResolutionSolanaSigAndS3Offload(t *testing.T) {
 
 	const vitalikAddr = "0xd8da6bf26964af9d7eed9e03e53415d37aa96045"
 	env.mock.setENS("vitalik.eth", vitalikAddr)
+	env.mock.addSSOIdentity(301, "siwe", vitalikAddr)
 
 	vitPub, vitPriv, err := GenerateP256KeyPair()
 	if err != nil {
@@ -920,5 +1061,147 @@ func TestENSResolutionSolanaSigAndS3Offload(t *testing.T) {
 	fbMsg := fbResp["message"].(map[string]any)
 	if fbMsg["ciphertext"] == "" {
 		t.Fatalf("expected inline ciphertext fallback when svc-file is offline, got empty")
+	}
+}
+
+// 5) P0 Mandatory Wallet Signature / SSO Bridge, Two-Phase Holds Lifecycle & Tenant Override Guard
+func TestMandatoryWalletSignatureSSOBridgeAndTwoPhaseHolds(t *testing.T) {
+	t.Parallel()
+	env := setupTestEnv(t)
+
+	attackerTok := mintAccessToken(t, 401, "attacker", "member", 1)
+	ssoUserTok := mintAccessToken(t, 402, "sso_holder", "member", 1)
+	strangerTok := mintAccessToken(t, 403, "hold_stranger", "member", 2)
+	tenantAdminTok := mintAccessToken(t, 404, "t1_admin", "admin", 1)
+	superAdminTok := mintAccessToken(t, 1, "root_admin", "admin", 0)
+
+	const (
+		victimWallet   = "0x7777777777777777777777777777777777777777"
+		ssoWallet      = "0x8888888888888888888888888888888888888888"
+		nftContract    = "0xBC4CA0EdA7647A8aB7C2061c2E118A18a936f13D"
+		strangerPriv   = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318"
+	)
+
+	// 1. Unsigned arbitrary wallet claim MUST fail with 401 wallet_signature_required
+	unauthCode, unauthBody, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/identities", attackerTok, map[string]any{
+		"walletAddress": victimWallet,
+		"chainFamily":   "evm",
+	})
+	if unauthCode != http.StatusUnauthorized || unauthBody["error"] != "wallet_signature_required" {
+		t.Fatalf("unsigned claim expected 401 wallet_signature_required, got %d %v", unauthCode, unauthBody)
+	}
+
+	// Legacy unverified DB row (verified_via='jwt') MUST NOT grant NFT or wallet access
+	if err := env.db.Create(&WalletIdentity{
+		TenantID:       1,
+		UserID:         401,
+		WalletAddress:  victimWallet,
+		DisplayAddress: victimWallet,
+		ChainFamily:    "evm",
+		VerifiedVia:    "jwt",
+	}).Error; err != nil {
+		t.Fatalf("seed legacy jwt row: %v", err)
+	}
+	env.mock.setNFTOwner("ethereum", nftContract, "77", victimWallet)
+	if code, _, _ := doReq(t, env.router, http.MethodGet, "/api/nftmail/messages?nft_handle=ethereum:"+nftContract+":77", attackerTok, nil); code != http.StatusForbidden {
+		t.Fatalf("unverified legacy jwt row must NOT grant NFT inbox access, got %d", code)
+	}
+
+	// 2. SSO-bound wallet in platform/auth (/auth/identities) works immediately WITHOUT manual POST /identities!
+	env.mock.addSSOIdentity(402, "eip155", "eip155:1:"+ssoWallet)
+	env.mock.setNFTOwner("ethereum", nftContract, "88", ssoWallet)
+
+	idCode, idBody, _ := doReq(t, env.router, http.MethodGet, "/api/nftmail/identities", ssoUserTok, nil)
+	if idCode != http.StatusOK {
+		t.Fatalf("GET /identities failed: %d %v", idCode, idBody)
+	}
+	idList, _ := idBody["identities"].([]any)
+	if len(idList) != 1 || idList[0].(map[string]any)["verifiedVia"] != "pf_auth_sso" {
+		t.Fatalf("expected merged pf_auth_sso identity, got %v", idList)
+	}
+	if code, body, _ := doReq(t, env.router, http.MethodGet, "/api/nftmail/messages?nft_handle=ethereum:"+nftContract+":88", ssoUserTok, nil); code != http.StatusOK {
+		t.Fatalf("SSO wallet owner expected 200 on live NFT inbox, got %d %v", code, body)
+	}
+
+	// 3. Two-Phase Billing Holds (CreateHold -> ReleaseHold on accept, CaptureHold on spam)
+	env.mock.mu.Lock()
+	env.mock.holdsEnabled = true
+	env.mock.mu.Unlock()
+	env.mock.setCredits(2, 300)
+
+	// SSO holder configures 40-credit stranger postage policy
+	if pCode, pBody, _ := doReq(t, env.router, http.MethodPut, "/api/nftmail/policies", ssoUserTok, map[string]any{
+		"targetHandle":           ssoWallet,
+		"strangerPostageCredits": 40,
+	}); pCode != http.StatusCreated {
+		t.Fatalf("policy create failed: %d %v", pCode, pBody)
+	}
+
+	sigBind, strangerWallet, _ := signEVMPersonalMessage(strangerPriv, []byte("bind-hold-stranger"))
+	if bCode, bBody, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/identities", strangerTok, map[string]any{
+		"walletAddress": strangerWallet,
+		"chainFamily":   "evm",
+		"signedMessage": "bind-hold-stranger",
+		"signature":     sigBind,
+	}); bCode != http.StatusCreated {
+		t.Fatalf("bind stranger failed: %d %v", bCode, bBody)
+	}
+
+	// Mail #1 -> CreateHold(40), accept -> ReleaseHold(40)
+	m1Code, m1Body, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/messages/send", strangerTok, map[string]any{
+		"to":             ssoWallet,
+		"subject":        "Two-phase hold legitimate message",
+		"encryptionMode": "plaintext",
+		"plaintext":      "Hello via two-phase hold",
+	})
+	if m1Code != http.StatusCreated {
+		t.Fatalf("send hold mail #1 failed: %d %v", m1Code, m1Body)
+	}
+	m1 := m1Body["message"].(map[string]any)
+	m1ID := int64(m1["id"].(float64))
+	if m1["postageHoldId"] == "" || env.mock.getCredits(2) != 260 {
+		t.Fatalf("expected postageHoldId and 260 available credits, got msg=%v credits=%d", m1, env.mock.getCredits(2))
+	}
+	if aCode, aBody, _ := doReq(t, env.router, http.MethodPost, fmt.Sprintf("/api/nftmail/messages/%d/accept", m1ID), ssoUserTok, nil); aCode != http.StatusOK {
+		t.Fatalf("accept hold mail #1 failed: %d %v", aCode, aBody)
+	}
+	if env.mock.getCredits(2) != 300 {
+		t.Fatalf("expected ReleaseHold to restore sender credits to 300, got %d", env.mock.getCredits(2))
+	}
+
+	// Mail #2 -> CreateHold(40), spam -> CaptureHold(40) transferring to recipient tenant 1
+	m2Code, m2Body, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/messages/send", strangerTok, map[string]any{
+		"to":             ssoWallet,
+		"subject":        "Two-phase hold spam message",
+		"encryptionMode": "plaintext",
+		"plaintext":      "Spam via hold",
+	})
+	if m2Code != http.StatusCreated {
+		t.Fatalf("send hold mail #2 failed: %d %v", m2Code, m2Body)
+	}
+	m2ID := int64(m2Body["message"].(map[string]any)["id"].(float64))
+	if sCode, sBody, _ := doReq(t, env.router, http.MethodPost, fmt.Sprintf("/api/nftmail/messages/%d/spam", m2ID), ssoUserTok, nil); sCode != http.StatusOK {
+		t.Fatalf("spam hold mail #2 failed: %d %v", sCode, sBody)
+	}
+	if env.mock.getCredits(2) != 260 || env.mock.getCredits(1) != 40 {
+		t.Fatalf("expected CaptureHold to slash sender (260) and credit recipient tenant 1 (40), got t2=%d t1=%d", env.mock.getCredits(2), env.mock.getCredits(1))
+	}
+
+	// 4. Tenant Override Guard: Tenant Admin (tenantId=1) cannot create collection in tenantId=2; SuperAdmin (tenantId=0) can!
+	tAdminCode, tAdminResp, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/collections?tenantId=2", tenantAdminTok, map[string]any{
+		"tenantId":        2,
+		"slug":            "tadmin-col",
+		"contractAddress": nftContract,
+	})
+	if tAdminCode != http.StatusCreated || int(tAdminResp["collection"].(map[string]any)["tenantId"].(float64)) != 1 {
+		t.Fatalf("tenant admin must stay confined to tenant 1, got %d %v", tAdminCode, tAdminResp)
+	}
+	saCode, saResp, _ := doReq(t, env.router, http.MethodPost, "/api/nftmail/collections?tenantId=2", superAdminTok, map[string]any{
+		"tenantId":        2,
+		"slug":            "superadmin-col",
+		"contractAddress": nftContract,
+	})
+	if saCode != http.StatusCreated || int(saResp["collection"].(map[string]any)["tenantId"].(float64)) != 2 {
+		t.Fatalf("superadmin must be able to target tenant 2, got %d %v", saCode, saResp)
 	}
 }

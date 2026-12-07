@@ -9,6 +9,7 @@ import (
 
 type Camera struct {
 	ID        uint           `gorm:"primarykey" json:"id"`
+	TenantID  int            `gorm:"column:tenant_id;not null;default:0;index" json:"tenant_id"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
@@ -61,6 +62,7 @@ type Camera struct {
 
 type Recording struct {
 	ID        uint           `gorm:"primarykey" json:"id"`
+	TenantID  int            `gorm:"column:tenant_id;not null;default:0;index" json:"tenant_id"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
@@ -87,6 +89,7 @@ type Recording struct {
 
 type Snapshot struct {
 	ID        uint           `gorm:"primarykey" json:"id"`
+	TenantID  int            `gorm:"column:tenant_id;not null;default:0;index" json:"tenant_id"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
@@ -103,6 +106,7 @@ type Snapshot struct {
 
 type Alert struct {
 	ID        uint           `gorm:"primarykey" json:"id"`
+	TenantID  int            `gorm:"column:tenant_id;not null;default:0;index" json:"tenant_id"`
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`

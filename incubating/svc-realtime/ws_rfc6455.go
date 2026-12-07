@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -48,7 +50,59 @@ type wsConn struct {
 	closeOnce sync.Once
 }
 
+func isCookieAuthenticatedWS(c *gin.Context) bool {
+	if strings.TrimSpace(c.GetHeader("Authorization")) != "" {
+		return false
+	}
+	if strings.TrimSpace(c.Query("token")) != "" {
+		return false
+	}
+	ck, err := c.Cookie("pf_access")
+	return err == nil && strings.TrimSpace(ck) != ""
+}
+
+func validateWSOriginForCookieAuth(c *gin.Context) bool {
+	origin := strings.TrimSpace(c.GetHeader("Origin"))
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if allowRaw := strings.TrimSpace(os.Getenv("REALTIME_ALLOWED_ORIGINS")); allowRaw != "" {
+		for _, item := range strings.Split(allowRaw, ",") {
+			item = strings.TrimSpace(item)
+			if item != "" && strings.EqualFold(item, origin) {
+				return true
+			}
+		}
+	}
+	candidates := []string{c.Request.Host}
+	if xfh := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); xfh != "" {
+		for _, part := range strings.Split(xfh, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+	for _, hostCand := range candidates {
+		hostCand = strings.TrimSpace(hostCand)
+		if hostCand == "" {
+			continue
+		}
+		if strings.EqualFold(u.Host, hostCand) {
+			return true
+		}
+	}
+	return false
+}
+
 func upgradeWebSocket(c *gin.Context) (*wsConn, error) {
+	if isCookieAuthenticatedWS(c) && !validateWSOriginForCookieAuth(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "cross-origin cookie WebSocket upgrade forbidden"})
+		return nil, errors.New("cross-origin cookie websocket upgrade forbidden")
+	}
 	if !headerContainsToken(c.GetHeader("Connection"), "upgrade") ||
 		!strings.EqualFold(strings.TrimSpace(c.GetHeader("Upgrade")), "websocket") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "expected WebSocket Upgrade headers"})

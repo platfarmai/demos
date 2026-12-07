@@ -140,6 +140,13 @@ func canGRPCAdminOrPublish(ident *ProtocolAuthIdentity) bool {
 	return false
 }
 
+func canGRPCCrossTenant(ident *ProtocolAuthIdentity) bool {
+	if ident == nil {
+		return false
+	}
+	return (ident.Role == "admin" && ident.TenantID == 0) || ident.IsService || ident.ViaSecret
+}
+
 func (s *grpcServiceImpl) Publish(ctx context.Context, req *GRPCPublishRequest) (*PublishResult, error) {
 	ident, _, err := s.authenticate(ctx)
 	if err != nil {
@@ -151,6 +158,9 @@ func (s *grpcServiceImpl) Publish(ctx context.Context, req *GRPCPublishRequest) 
 
 	targetTenant := ident.TenantID
 	if req.TenantID != nil {
+		if *req.TenantID != ident.TenantID && !canGRPCCrossTenant(ident) {
+			return nil, status.Error(codes.PermissionDenied, "cross-tenant publish forbidden")
+		}
 		targetTenant = *req.TenantID
 	}
 	sender := ident.Username
@@ -179,7 +189,7 @@ func (s *grpcServiceImpl) Presence(ctx context.Context, req *GRPCPresenceRequest
 	}
 	targetTenant := ident.TenantID
 	if req.TenantID != nil {
-		if *req.TenantID != ident.TenantID && ident.Role != "admin" && !ident.ViaSecret && !ident.IsService {
+		if *req.TenantID != ident.TenantID && !canGRPCCrossTenant(ident) {
 			return nil, status.Error(codes.PermissionDenied, "cross-tenant presence query forbidden")
 		}
 		targetTenant = *req.TenantID

@@ -224,13 +224,25 @@ func identity(c *gin.Context) (*pfauth.Claims, error) {
 	return pfauth.Identity(bearerHeader(c), c.GetHeader("X-PF-User-Token"))
 }
 
+var errCrossTenantForbidden = errors.New("cross-tenant access requires platform superadmin or non-OBO service token")
+
+func canCrossTenant(claims *pfauth.Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.IsSuperAdmin() {
+		return true
+	}
+	return claims.TokenType == "service" && claims.CallerSvc == ""
+}
+
 func requireAdmin(c *gin.Context) (*pfauth.Claims, bool) {
 	claims, err := identity(c)
 	if err != nil || claims == nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return nil, false
 	}
-	if claims.Role != "admin" {
+	if claims.Role != "admin" && !(claims.TokenType == "service" && claims.CallerSvc == "" && hasServicePublishScope(claims)) {
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role required"})
 		return nil, false
 	}
@@ -392,15 +404,33 @@ func queryHistory(db *gorm.DB, claims *pfauth.Claims, tenantFilterRaw, topicFilt
 		limit = 200
 	}
 	q := db.Model(&RealtimeMessageRow{})
-	if claims.Role == "admin" {
-		tf := strings.TrimSpace(tenantFilterRaw)
+	tf := strings.TrimSpace(tenantFilterRaw)
+	if canCrossTenant(claims) {
 		if tf != "" && !strings.EqualFold(tf, "all") {
-			if tid, err := strconv.Atoi(tf); err == nil && tid >= 0 {
-				q = q.Where("tenant_id = ?", tid)
+			tid, err := strconv.Atoi(tf)
+			if err != nil || tid < 0 {
+				return nil, errors.New("invalid tenantId")
 			}
+			q = q.Where("tenant_id = ?", tid)
 		}
 	} else {
-		q = q.Where("tenant_id = ? AND (user_id = 0 OR user_id = ?)", claims.TenantId, claims.UserId)
+		if tf != "" {
+			if strings.EqualFold(tf, "all") {
+				return nil, errCrossTenantForbidden
+			}
+			tid, err := strconv.Atoi(tf)
+			if err != nil || tid < 0 {
+				return nil, errors.New("invalid tenantId")
+			}
+			if tid != claims.TenantId {
+				return nil, errCrossTenantForbidden
+			}
+		}
+		if claims.Role == "admin" {
+			q = q.Where("tenant_id = ?", claims.TenantId)
+		} else {
+			q = q.Where("tenant_id = ? AND (user_id = 0 OR user_id = ?)", claims.TenantId, claims.UserId)
+		}
 	}
 	if topic := strings.TrimSpace(topicFilter); topic != "" {
 		q = q.Where("topic = ?", topic)
@@ -515,7 +545,7 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 		muxAsMessage := c.Query("mux") == "1"
 
 		// 先注册订阅再查询补偿账本，确保高并发下零漏消息、零重复投递
-		sub := hub.RegisterWithRole(claims.TenantId, claims.UserId, claims.Username, claims.Role, claims.TokenType == "service", "sse", c.Query("topics"))
+		sub := hub.RegisterWithRole(claims.TenantId, claims.UserId, claims.Username, claims.Role, claims.TokenType == "service" && claims.CallerSvc == "", "sse", c.Query("topics"))
 		defer hub.Unregister(sub.ID)
 
 		c.Writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -585,7 +615,7 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 		}
 		defer ws.Close()
 
-		sub := hub.RegisterWithRole(claims.TenantId, claims.UserId, claims.Username, claims.Role, claims.TokenType == "service", "ws", c.Query("topics"))
+		sub := hub.RegisterWithRole(claims.TenantId, claims.UserId, claims.Username, claims.Role, claims.TokenType == "service" && claims.CallerSvc == "", "ws", c.Query("topics"))
 		defer hub.Unregister(sub.ID)
 		sub.SetCloser(func() { ws.Close() })
 
@@ -667,6 +697,10 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "tenantId must be >= 0"})
 				return
 			}
+			if *in.TenantID != claims.TenantId && !canCrossTenant(claims) {
+				c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+				return
+			}
 			targetTenant = *in.TenantID
 		}
 		if in.UserID < 0 {
@@ -705,12 +739,17 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 			return
 		}
 		targetTenant := claims.TenantId
-		if claims.Role == "admin" || claims.TokenType == "service" {
-			if rawT := strings.TrimSpace(c.Query("tenantId")); rawT != "" {
-				if tid, convErr := strconv.Atoi(rawT); convErr == nil && tid >= 0 {
-					targetTenant = tid
-				}
+		if rawT := strings.TrimSpace(c.Query("tenantId")); rawT != "" {
+			tid, convErr := strconv.Atoi(rawT)
+			if convErr != nil || tid < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+				return
 			}
+			if tid != claims.TenantId && !canCrossTenant(claims) {
+				c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+				return
+			}
+			targetTenant = tid
 		}
 		snap := hub.PresenceSnapshot(targetTenant, c.Query("topic"))
 		c.JSON(http.StatusOK, snap)
@@ -732,8 +771,16 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 		}
 		targetTenant := claims.TenantId
 		if in.TenantID != nil {
+			if *in.TenantID < 0 {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "tenantId must be >= 0"})
+				return
+			}
+			if *in.TenantID != claims.TenantId && !canCrossTenant(claims) {
+				c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+				return
+			}
 			targetTenant = *in.TenantID
-		} else if strings.TrimSpace(in.ClientID) != "" {
+		} else if strings.TrimSpace(in.ClientID) != "" && canCrossTenant(claims) {
 			targetTenant = -1
 		}
 		kicked := hub.Kick(targetTenant, in.UserID, in.ClientID)
@@ -745,14 +792,38 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 
 	// 5. 上游事件到 HTTP RPC 路由规则管理（Admin CRUD）
 	r.GET(mount+"/routes", func(c *gin.Context) {
-		if _, ok := requireAdmin(c); !ok {
+		claims, ok := requireAdmin(c)
+		if !ok {
 			return
 		}
 		q := db.Model(&RealtimeRouteRow{})
-		if rawT := strings.TrimSpace(c.Query("tenantId")); rawT != "" && !strings.EqualFold(rawT, "all") {
-			if tid, err := strconv.Atoi(rawT); err == nil && tid >= 0 {
+		rawT := strings.TrimSpace(c.Query("tenantId"))
+		if canCrossTenant(claims) {
+			if rawT != "" && !strings.EqualFold(rawT, "all") {
+				tid, err := strconv.Atoi(rawT)
+				if err != nil || tid < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+					return
+				}
 				q = q.Where("tenant_id = ?", tid)
 			}
+		} else {
+			if rawT != "" {
+				if strings.EqualFold(rawT, "all") {
+					c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+					return
+				}
+				tid, err := strconv.Atoi(rawT)
+				if err != nil || tid < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+					return
+				}
+				if tid != claims.TenantId {
+					c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+					return
+				}
+			}
+			q = q.Where("tenant_id = ?", claims.TenantId)
 		}
 		var items []RealtimeRouteRow
 		if err := q.Order("id ASC").Find(&items).Error; err != nil {
@@ -777,9 +848,9 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "eventPattern is required"})
 			return
 		}
-		targetURL := strings.TrimSpace(in.TargetURL)
-		if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "targetUrl must start with http:// or https://"})
+		targetURL, uErr := validateRealtimeRouteTargetURL(in.TargetURL)
+		if uErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": uErr.Error()})
 			return
 		}
 		tenantID := claims.TenantId
@@ -788,7 +859,14 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "tenantId must be >= 0"})
 				return
 			}
+			if *in.TenantID != claims.TenantId && !canCrossTenant(claims) {
+				c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+				return
+			}
 			tenantID = *in.TenantID
+		} else if tenantID == 0 && !canCrossTenant(claims) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
+			return
 		}
 		timeoutMS := in.TimeoutMS
 		if timeoutMS <= 0 {
@@ -836,12 +914,26 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 	})
 
 	r.DELETE(mount+"/routes/:id", func(c *gin.Context) {
-		if _, ok := requireAdmin(c); !ok {
+		claims, ok := requireAdmin(c)
+		if !ok {
 			return
 		}
 		id, err := strconv.ParseInt(strings.TrimSpace(c.Param("id")), 10, 64)
 		if err != nil || id <= 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid route id"})
+			return
+		}
+		var existing RealtimeRouteRow
+		if fErr := db.First(&existing, id).Error; fErr != nil {
+			if errors.Is(fErr, gorm.ErrRecordNotFound) {
+				c.JSON(http.StatusNotFound, gin.H{"error": "route not found"})
+				return
+			}
+			c.JSON(http.StatusInternalServerError, gin.H{"error": fErr.Error()})
+			return
+		}
+		if existing.TenantID != claims.TenantId && !canCrossTenant(claims) {
+			c.JSON(http.StatusForbidden, gin.H{"error": errCrossTenantForbidden.Error()})
 			return
 		}
 		res := db.Delete(&RealtimeRouteRow{}, id)
@@ -863,7 +955,7 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
 		}
-		snap := hub.Snapshot(claims.TenantId, claims.Role == "admin", bus.Enabled(), bus.Connected())
+		snap := hub.Snapshot(claims.TenantId, canCrossTenant(claims), bus.Enabled(), bus.Connected())
 		c.JSON(http.StatusOK, snap)
 	})
 
@@ -876,20 +968,25 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 		items, qErr := queryHistory(db, claims, c.Query("tenantId"), c.Query("topic"), limit)
 		if qErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": qErr.Error()})
+			if errors.Is(qErr, errCrossTenantForbidden) {
+				c.JSON(http.StatusForbidden, gin.H{"error": qErr.Error()})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": qErr.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"items":    items,
-			"tenantId": claims.TenantId,
-			"isAdmin":  claims.Role == "admin",
+			"items":        items,
+			"tenantId":     claims.TenantId,
+			"isAdmin":      claims.Role == "admin",
+			"isSuperAdmin": claims.IsSuperAdmin(),
 		})
 	})
 
 	// 7. Inertia + Vue 3 + pf-ui 管理后台
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
-		isAdmin := authErr == nil && claims != nil && claims.Role == "admin"
+		isGlobal := authErr == nil && canCrossTenant(claims)
 		callerTenant := 0
 		if claims != nil {
 			callerTenant = claims.TenantId
@@ -899,13 +996,17 @@ func newRouterWithGateway(gw *Gateway) *gin.Engine {
 				if authErr != nil || claims == nil {
 					return HubStats{}, nil
 				}
-				return hub.Snapshot(callerTenant, isAdmin, bus.Enabled(), bus.Connected()), nil
+				return hub.Snapshot(callerTenant, isGlobal, bus.Enabled(), bus.Connected()), nil
 			}),
 			"history": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
 				if authErr != nil || claims == nil {
 					return []historyItemView{}, nil
 				}
-				return queryHistory(db, claims, ctx.Query("tenantId"), ctx.Query("topic"), 50)
+				tf := ctx.Query("tenantId")
+				if !isGlobal {
+					tf = ""
+				}
+				return queryHistory(db, claims, tf, ctx.Query("topic"), 50)
 			}),
 		})
 	})

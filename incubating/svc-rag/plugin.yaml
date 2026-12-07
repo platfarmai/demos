@@ -20,8 +20,9 @@ auth:
 permissions:
   needs_identity: true
   calls:
-    - "svc-ai:call"
     - "svc-billing:charge"
+  optional_calls:
+    - "svc-ai:call"
 
 limits:
   rate_per_minute: 600

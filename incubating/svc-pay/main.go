@@ -63,10 +63,7 @@ func main() {
 }
 
 func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
-	svc := &payService{
-		db:  ormDB,
-		box: mustInitSecretBox(ormDB),
-	}
+	svc := newPayService(ormDB)
 
 	subFS, err := fs.Sub(distFS, "web/dist")
 	if err != nil {
@@ -112,6 +109,10 @@ func newRouter(ormDB *gorm.DB) (*gin.Engine, *pfinertia.Engine) {
 	r.POST(mount+"/notify/:ifCode/:tenantId", svc.handleChannelWebhook())
 	r.GET(mount+"/checkout/:orderNo", svc.handleCheckoutPage())
 	r.POST(mount+"/checkout/:orderNo", svc.handleSandboxAction())
+
+	// 便捷别名路由（兼容 /api/pay/orders 与 /api/pay/refunds）
+	r.POST(mount+"/orders", svc.handleCreateOrder())
+	r.POST(mount+"/refunds", svc.handleCreateRefund())
 
 	// 标准收付退查 V1 API（同时兼容内部服务 Token、用户 Token 与开放平台 AppToken）
 	v1 := r.Group(mount + "/v1")
@@ -167,7 +168,10 @@ func (s *payService) buildChannelViews(ctx context.Context, tenantID int, pubBas
 		}
 		enabled := row.Enabled
 		configured := exists
-		if meta.ParamsOptional && !exists && os.Getenv("PAY_SANDBOX") != "off" {
+		if meta.IfCode == "sandbox" && !isSandboxEnabled() {
+			enabled = false
+			configured = false
+		} else if meta.ParamsOptional && !exists && isSandboxEnabled() {
 			enabled = true
 			configured = true
 		}
@@ -212,6 +216,10 @@ func (s *payService) mountAdminAndConsole(r *gin.Engine, inertia *pfinertia.Engi
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			c.JSON(400, gin.H{"error": "invalid json"})
+			return
+		}
+		if ifCode == "sandbox" && in.Enabled && !isSandboxEnabled() {
+			c.JSON(400, gin.H{"error": "sandbox channel is disabled; set PAY_SANDBOX=on to enable"})
 			return
 		}
 
@@ -265,7 +273,7 @@ func (s *payService) mountAdminAndConsole(r *gin.Engine, inertia *pfinertia.Engi
 			c.JSON(500, gin.H{"error": "save channel failed"})
 			return
 		}
-		emitPayAudit(claims.TenantId, claims.Username, "pay.channel.update", ifCode, fmt.Sprintf("enabled=%v", in.Enabled))
+		s.emitPayAudit(claims.TenantId, claims.Username, "pay.channel.update", ifCode, fmt.Sprintf("enabled=%v", in.Enabled))
 		if pfinertia.IsInertia(c) {
 			inertia.SetFlash(c, "success", drv.Meta().Title+" 配置已加密保存")
 			inertia.Redirect(c, consolePrefix+"?tab=channels")

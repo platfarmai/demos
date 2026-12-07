@@ -593,7 +593,9 @@ func tryOpenAIEmbed(ctx context.Context, texts []string) ([][]float32, error) {
 			StaticToken:  os.Getenv("PF_SERVICE_TOKEN"),
 			HTTPClient:   embedHTTPClient,
 		})
-		if err := cli.DoJSON(ctx, http.MethodPost, "/api/ai/v1/embeddings", reqBody, &respBody); err != nil {
+		aiCtx, aiCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer aiCancel()
+		if err := cli.DoJSON(aiCtx, http.MethodPost, "/api/ai/v1/embeddings", reqBody, &respBody); err != nil {
 			return nil, err
 		}
 

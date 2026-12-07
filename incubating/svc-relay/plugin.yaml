@@ -1,0 +1,118 @@
+# svc-relay — 全渠道消息中转台（Omnichannel Message Relay）
+# 统一接入微信客服 (wechat_kf)、飞书机器人 (feishu)、Discord Bot (discord)、
+# 可嵌入网页客服组件 (livechat)、通用 Webhook (webhook) 与零配置沙箱 (sandbox)。
+# 全部第三方凭证、Token 共享与回调验签委托给 svc-connect，实时推送委托给 svc-realtime。
+manifest: v1
+id: svc-relay
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/relay
+  strip_path: false
+  public_routes:
+    - GET /public/*     # LiveChat 嵌入式 widget.js 与访客消息拉取（HMAC 会话令牌鉴权）
+    - POST /public/*    # LiveChat 访客会话建立与访客消息上报（HMAC 会话令牌鉴权）
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-config:read
+    - svc-audit:write
+  optional_calls:
+    - svc-connect:send
+    - svc-realtime:publish
+    - svc-file:write
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin,    desc: 配置全渠道接入、转发规则、触发微信客服同步并管理所有会话 }
+    - { name: operator, desc: 查看会话消息、通过中转台向访客回复消息及触发同步 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: relay.read,  desc: 查询渠道、会话、消息记录、转发规则与转发日志 }
+    - { name: relay.write, desc: 管理渠道配置、转发规则、触发微信客服拉取同步与入站写入 }
+    - { name: relay.send,  desc: 通过规范化会话接口向任意已绑定渠道发送出站回复消息 }
+
+open_api:
+  - { route: "GET /api/relay/channels",                 scope: relay.read }
+  - { route: "POST /api/relay/channels/*/sync-kf",      scope: relay.write }
+  - { route: "GET /api/relay/conversations",            scope: relay.read }
+  - { route: "GET /api/relay/conversations/*/messages", scope: relay.read }
+  - { route: "POST /api/relay/conversations/*/send",    scope: relay.send }
+
+mcp_tools:
+  - name: relay_list_conversations
+    desc: 列出当前租户下全渠道统一会话列表，支持按渠道编码、渠道类型与会话状态筛选
+    route: GET /api/relay/conversations
+    scope: relay.read
+    input_schema:
+      type: object
+      properties:
+        channelCode: { type: string, description: "按渠道编码筛选（可选）" }
+        kind: { type: string, enum: [wechat_kf, feishu, discord, livechat, webhook, sandbox], description: "按渠道类型筛选（可选）" }
+        status: { type: string, enum: [open, closed], description: "按会话状态筛选（可选）" }
+  - name: relay_send_message
+    desc: 向指定全渠道会话 (convNo) 发送规范化出站消息（自动经由 svc-connect / svc-realtime 路由）
+    route: POST /api/relay/conversations/:convNo/send
+    scope: relay.send
+    input_schema:
+      type: object
+      required: [convNo, text]
+      properties:
+        convNo: { type: string, description: "统一会话编号 (convNo)" }
+        msgType: { type: string, enum: [text, image, file, card], description: "消息类型，默认 text" }
+        text: { type: string, description: "文本内容" }
+        senderName: { type: string, description: "发送者展示名（可选）" }
+  - name: relay_sync_wechat_kf
+    desc: 主动向微信客服 (/cgi-bin/kf/sync_msg) 拉取指定渠道的新消息，自动去重、推进游标并触发下游转发规则
+    route: POST /api/relay/channels/:code/sync-kf
+    scope: relay.write
+    input_schema:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, description: "微信客服渠道编码 (channelCode)" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "消息中转台"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - RELAY_DATABASE_URL
+    - DATABASE_URL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+    - RELAY_LIVECHAT_SECRET
+    - RELAY_FORWARD_HMAC_SECRET
+    - RELAY_CONNECT_URL
+    - RELAY_REALTIME_URL
+    - RELAY_PUBLIC_BASE
+
+data:
+  database: pf_svc_relay
+  schema: svc_relay
+
+test:
+  command: /contract-test

@@ -30,10 +30,12 @@ permissions:
     - svc-chain:chain.read
     - svc-billing:charge
     - svc-billing:topup
+    - svc-billing:hold
     - svc-file:write
     - svc-file:read
-    - svc-realtime:publish
     - svc-audit:write
+  optional_calls:
+    - svc-realtime:publish
 
 limits:
   rate_per_minute: 600
@@ -58,7 +60,6 @@ mcp_tools:
     desc: 查询当前用户名下已绑定钱包收件箱或实时持有的 NFT 资产收件箱加密邮件列表
     route: GET /api/nftmail/messages
     scope: nftmail.read
-    required_scope: nftmail.read
     input_schema:
       type: object
       properties:
@@ -69,7 +70,6 @@ mcp_tools:
     desc: 读取指定加密信件详情与 E2EE 密文信封（NFT 邮件实时校验当前链上持有权）
     route: GET /api/nftmail/messages/:id
     scope: nftmail.read
-    required_scope: nftmail.read
     input_schema:
       type: object
       required: [id]
@@ -79,7 +79,6 @@ mcp_tools:
     desc: 解析钱包地址、ENS 域名或 NFT 资产句柄当前持有者的 E2EE P-256 加密公钥与门禁邮资策略
     route: GET /api/nftmail/public/keys/:handle
     scope: nftmail.read
-    required_scope: nftmail.read
     input_schema:
       type: object
       required: [handle]
@@ -89,7 +88,6 @@ mcp_tools:
     desc: 向钱包地址、ENS 域名或 NFT 资产句柄发送 E2EE 端到端加密邮件（自动执行 Token-Gated 验资或微额邮资质押）
     route: POST /api/nftmail/messages/send
     scope: nftmail.send
-    required_scope: nftmail.send
     approval_required: true
     input_schema:
       type: object

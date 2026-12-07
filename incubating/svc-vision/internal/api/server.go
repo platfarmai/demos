@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -12,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -85,13 +88,20 @@ func (s *Server) Drain() {
 }
 
 func NewServer(cfg *config.Config, cameraMgr *camera.CameraManager, storageMgr *storage.Manager, alertMgr *alert.Manager, dist fs.FS) *Server {
+	secret := []byte(strings.TrimSpace(os.Getenv("VISION_MEDIA_SECRET")))
+	if len(secret) == 0 {
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			panic("svc-vision: failed to generate random VISION_MEDIA_SECRET: " + err.Error())
+		}
+	}
 	s := &Server{
 		cfg:         cfg,
 		cameraMgr:   cameraMgr,
 		storageMgr:  storageMgr,
 		alertMgr:    alertMgr,
 		dist:        dist,
-		mediaSecret: []byte(os.Getenv("VISION_MEDIA_SECRET")),
+		mediaSecret: secret,
 		wsUpgrader: websocket.Upgrader{
 			CheckOrigin:     func(r *http.Request) bool { return true },
 			ReadBufferSize:  1024,
@@ -270,7 +280,7 @@ func (s *Server) mountConsole(r *gin.Engine, g *gin.RouterGroup) {
 
 	renderConsole := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
-		claims, authErr := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+		claims, authErr := visionIdentity(c)
 
 		engine.Render(c, "Console", pfinertia.Props{
 			"service": "svc-vision",
@@ -296,7 +306,7 @@ func (s *Server) mountConsole(r *gin.Engine, g *gin.RouterGroup) {
 					return nil, nil
 				}
 				expTime := time.Now().Add(mediaTokenTTL).UTC()
-				tok := s.makeMediaToken(claims.Username, mapRole(claims.Role), expTime.Unix())
+				tok := s.makeMediaTokenForTenant(claims.Username, mapRole(claims.Role), claims.TenantId, expTime.Unix())
 				return gin.H{
 					"token":     tok,
 					"expiresAt": expTime.Format(time.RFC3339),
@@ -358,10 +368,140 @@ func mapRole(platformRole string) string {
 	return "viewer"
 }
 
-// authMiddleware 通过 vendored pfauth（RS256）校验网关转发的 JWT，并把身份写入 context。
+func visionIdentity(c *gin.Context) (*pfauth.Claims, error) {
+	authz := strings.TrimSpace(c.GetHeader("Authorization"))
+	if authz == "" {
+		if ck, err := c.Cookie("pf_access"); err == nil && strings.TrimSpace(ck) != "" {
+			authz = "Bearer " + strings.TrimSpace(ck)
+		}
+	}
+	return pfauth.Identity(authz, c.GetHeader("X-PF-User-Token"))
+}
+
+func isSuperAdminContext(c *gin.Context) bool {
+	if v, ok := c.Get("isSuperAdmin"); ok {
+		if b, okB := v.(bool); okB {
+			return b
+		}
+	}
+	return false
+}
+
+func currentTenantScope(c *gin.Context) (tenantID int, superAdmin bool) {
+	sa := isSuperAdminContext(c)
+	if sa {
+		if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
+			if v, err := strconv.Atoi(q); err == nil && v >= 0 {
+				return v, false
+			}
+		}
+		return 0, true
+	}
+	if v, ok := c.Get("tenantId"); ok {
+		if tid, okInt := v.(int); okInt {
+			return tid, false
+		}
+	}
+	return 0, false
+}
+
+func canAccessTenant(c *gin.Context, rowTenantID int) bool {
+	tid, superAdmin := currentTenantScope(c)
+	return superAdmin || rowTenantID == tid
+}
+
+func isBlockedProbeAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	clean := addr.Unmap().WithZone("")
+	if clean.IsLoopback() ||
+		clean.IsLinkLocalUnicast() ||
+		clean.IsLinkLocalMulticast() ||
+		clean.IsMulticast() ||
+		clean.IsUnspecified() {
+		return true
+	}
+	metaPrefix := netip.MustParsePrefix("169.254.0.0/16")
+	zeroPrefix := netip.MustParsePrefix("0.0.0.0/8")
+	if metaPrefix.Contains(clean) || zeroPrefix.Contains(clean) {
+		return true
+	}
+	return false
+}
+
+func validateCameraProbeTarget(rawTarget string) error {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" {
+		return errors.New("empty target address")
+	}
+	if strings.ContainsAny(trimmed, "\r\n\t\\") {
+		return errors.New("invalid characters in target address")
+	}
+	host := trimmed
+	if strings.Contains(trimmed, "://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" {
+			return errors.New("invalid target URL")
+		}
+		host = u.Hostname()
+	} else if h, _, err := net.SplitHostPort(trimmed); err == nil && h != "" {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return errors.New("empty target host")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isBlockedProbeAddr(addr) {
+			return fmt.Errorf("blocked target IP %s (loopback/metadata/link-local forbidden)", addr.String())
+		}
+		return nil
+	}
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		host == "host.docker.internal" ||
+		strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("blocked internal hostname %q", host)
+	}
+	// Block single-label Docker core-net container names (auth, gateway, redis, postgres, minio, svc-*, etc.)
+	if !strings.Contains(host, ".") {
+		return fmt.Errorf("blocked single-label core-net hostname %q", host)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host); err == nil {
+		for _, a := range addrs {
+			if isBlockedProbeAddr(a) {
+				return fmt.Errorf("hostname %q resolves to blocked IP %s", host, a.String())
+			}
+		}
+	}
+	return nil
+}
+
+func validateScanCIDR(rawCIDR string) error {
+	pfx, err := netip.ParsePrefix(strings.TrimSpace(rawCIDR))
+	if err != nil {
+		return fmt.Errorf("invalid network CIDR %q", rawCIDR)
+	}
+	addr := pfx.Addr().Unmap()
+	if isBlockedProbeAddr(addr) {
+		return fmt.Errorf("blocked scan CIDR %s (loopback/metadata/link-local forbidden)", pfx.String())
+	}
+	if addr.Is4() && pfx.Bits() < 16 {
+		return fmt.Errorf("scan CIDR %s is too broad (minimum /16)", pfx.String())
+	}
+	if addr.Is6() && pfx.Bits() < 112 {
+		return fmt.Errorf("IPv6 scan CIDR %s is too broad", pfx.String())
+	}
+	return nil
+}
+
+// authMiddleware 通过 vendored pfauth（RS256）校验网关转发的 JWT，并把身份与租户写入 context。
 func (s *Server) authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		claims, err := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+		claims, err := visionIdentity(c)
 		if err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 			c.Abort()
@@ -370,6 +510,9 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 		c.Set("username", claims.Username)
 		c.Set("role", mapRole(claims.Role))
 		c.Set("userId", claims.UserId)
+		c.Set("tenantId", claims.TenantId)
+		c.Set("isSuperAdmin", claims.IsSuperAdmin())
+		c.Set("claims", claims)
 		c.Next()
 	}
 }
@@ -391,7 +534,7 @@ func (s *Server) writeGuard() gin.HandlerFunc {
 }
 
 func (s *Server) handleMe(c *gin.Context) {
-	claims, err := pfauth.Identity(c.GetHeader("Authorization"), c.GetHeader("X-PF-User-Token"))
+	claims, err := visionIdentity(c)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
@@ -408,46 +551,62 @@ func (s *Server) handleMe(c *gin.Context) {
 
 const mediaTokenTTL = 10 * time.Minute
 
-// makeMediaToken 生成媒体短时签名：base64url(username|role|exp) + "." + hex(HMAC-SHA256(payload, VISION_MEDIA_SECRET))。
 func (s *Server) makeMediaToken(username, role string, exp int64) string {
-	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%s|%s|%d", username, role, exp)))
+	return s.makeMediaTokenForTenant(username, role, 0, exp)
+}
+
+// makeMediaTokenForTenant 生成媒体短时签名：base64url(username|role|tenantId|exp) + "." + hex(HMAC-SHA256(payload, mediaSecret))。
+func (s *Server) makeMediaTokenForTenant(username, role string, tenantID int, exp int64) string {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%s|%s|%d|%d", username, role, tenantID, exp)))
 	mac := hmac.New(sha256.New, s.mediaSecret)
 	mac.Write([]byte(payload))
 	sig := hex.EncodeToString(mac.Sum(nil))
 	return payload + "." + sig
 }
 
-func (s *Server) parseMediaToken(token string) (string, string, error) {
+func (s *Server) parseMediaToken(token string) (string, string, int, error) {
+	if len(s.mediaSecret) == 0 {
+		return "", "", 0, fmt.Errorf("media secret uninitialized")
+	}
 	parts := strings.SplitN(token, ".", 2)
 	if len(parts) != 2 {
-		return "", "", fmt.Errorf("invalid token format")
+		return "", "", 0, fmt.Errorf("invalid token format")
 	}
 	mac := hmac.New(sha256.New, s.mediaSecret)
 	mac.Write([]byte(parts[0]))
 	expected := hex.EncodeToString(mac.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(expected), []byte(parts[1])) != 1 {
-		return "", "", fmt.Errorf("invalid token signature")
+		return "", "", 0, fmt.Errorf("invalid token signature")
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", "", fmt.Errorf("failed to decode token")
+		return "", "", 0, fmt.Errorf("failed to decode token")
 	}
 	segs := strings.Split(string(payloadBytes), "|")
-	if len(segs) != 3 {
-		return "", "", fmt.Errorf("invalid token content")
+	if len(segs) == 4 {
+		tid, _ := strconv.Atoi(segs[2])
+		exp, err := strconv.ParseInt(segs[3], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			return "", "", 0, fmt.Errorf("token expired")
+		}
+		return segs[0], segs[1], tid, nil
 	}
-	exp, err := strconv.ParseInt(segs[2], 10, 64)
-	if err != nil || time.Now().Unix() > exp {
-		return "", "", fmt.Errorf("token expired")
+	if len(segs) == 3 {
+		exp, err := strconv.ParseInt(segs[2], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			return "", "", 0, fmt.Errorf("token expired")
+		}
+		return segs[0], segs[1], 0, nil
 	}
-	return segs[0], segs[1], nil
+	return "", "", 0, fmt.Errorf("invalid token content")
 }
 
 func (s *Server) issueMediaToken(c *gin.Context) {
 	username, _ := c.Get("username")
 	role, _ := c.Get("role")
+	tid, _ := currentTenantScope(c)
 	exp := time.Now().Add(mediaTokenTTL).Unix()
-	token := s.makeMediaToken(fmt.Sprint(username), fmt.Sprint(role), exp)
+	token := s.makeMediaTokenForTenant(fmt.Sprint(username), fmt.Sprint(role), tid, exp)
 	c.JSON(http.StatusOK, gin.H{"token": token, "expiresAt": exp})
 }
 
@@ -465,15 +624,19 @@ func (s *Server) mediaAuthMiddleware() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		if username, role, err := s.parseMediaToken(token); err == nil {
+		if username, role, tid, err := s.parseMediaToken(token); err == nil {
 			c.Set("username", username)
 			c.Set("role", role)
+			c.Set("tenantId", tid)
+			c.Set("isSuperAdmin", role == "admin" && tid == 0)
 			c.Next()
 			return
 		}
 		if claims, err := pfauth.Identity("Bearer "+token, c.GetHeader("X-PF-User-Token")); err == nil {
 			c.Set("username", claims.Username)
 			c.Set("role", mapRole(claims.Role))
+			c.Set("tenantId", claims.TenantId)
+			c.Set("isSuperAdmin", claims.IsSuperAdmin())
 			c.Next()
 			return
 		}
@@ -491,18 +654,60 @@ func (s *Server) getVersion(c *gin.Context) {
 	})
 }
 
+func (s *Server) lookupCameraScoped(c *gin.Context, id uint) (*models.Camera, bool) {
+	var cam *models.Camera
+	if s.cameraMgr != nil {
+		m, err := s.cameraMgr.GetCamera(id)
+		if err != nil {
+			return nil, false
+		}
+		cam = m
+	} else if db := database.GetDB(); db != nil {
+		var row models.Camera
+		if err := db.First(&row, id).Error; err != nil {
+			return nil, false
+		}
+		cam = &row
+	} else {
+		return nil, false
+	}
+	if !canAccessTenant(c, cam.TenantID) {
+		return nil, false
+	}
+	return cam, true
+}
+
 func (s *Server) listCameras(c *gin.Context) {
-	cameras, err := s.cameraMgr.ListCameras()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+	var all []models.Camera
+	if s.cameraMgr != nil {
+		var err error
+		all, err = s.cameraMgr.ListCameras()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	} else if db := database.GetDB(); db != nil {
+		if err := db.Where("deleted_at IS NULL").Order("id ASC").Find(&all).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
-	previewDefault := s.cameraMgr.NormalizePreviewSrc("")
-	for i := range cameras {
-		cameras[i].Password = ""
-		cameras[i].PTZSupported = s.cameraMgr.PTZCapability(cameras[i].ID)
-		cameras[i].PreviewDefault = previewDefault
+	previewDefault := "main"
+	if s.cameraMgr != nil {
+		previewDefault = s.cameraMgr.NormalizePreviewSrc("")
+	}
+	cameras := make([]models.Camera, 0, len(all))
+	for i := range all {
+		if !canAccessTenant(c, all[i].TenantID) {
+			continue
+		}
+		all[i].Password = ""
+		if s.cameraMgr != nil {
+			all[i].PTZSupported = s.cameraMgr.PTZCapability(all[i].ID)
+		}
+		all[i].PreviewDefault = previewDefault
+		cameras = append(cameras, all[i])
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -611,7 +816,20 @@ func (s *Server) createCamera(c *gin.Context) {
 	}
 
 	cam := req.toModel()
+	tid, _ := currentTenantScope(c)
+	cam.TenantID = tid
 	s.applyCameraDefaults(&req, cam)
+
+	if err := validateCameraProbeTarget(cam.IP); err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(cam.OnvifAddress) != "" {
+		if err := validateCameraProbeTarget(cam.OnvifAddress); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	}
 
 	if cam.Protocol == "rtsp" && cam.RecordType == "motion" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "RTSP cameras do not support motion-detection recording (it relies on ONVIF event reporting); please choose continuous or scheduled recording"})
@@ -652,9 +870,16 @@ func (s *Server) createCamera(c *gin.Context) {
 		}
 	}
 
-	if err := s.cameraMgr.CreateCamera(cam); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
+	if s.cameraMgr != nil {
+		if err := s.cameraMgr.CreateCamera(cam); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	} else if db := database.GetDB(); db != nil {
+		if err := db.Create(cam).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
 	cam.Password = ""
@@ -662,15 +887,17 @@ func (s *Server) createCamera(c *gin.Context) {
 }
 
 func (s *Server) getCamera(c *gin.Context) {
-	id := c.Param("id")
-	cam, err := s.cameraMgr.GetCamera(parseUint(id))
-	if err != nil {
+	id := parseUint(c.Param("id"))
+	cam, ok := s.lookupCameraScoped(c, id)
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
 		return
 	}
 	cam.Password = ""
-	cam.PTZSupported = s.cameraMgr.PTZCapability(parseUint(id))
-	cam.PreviewDefault = s.cameraMgr.NormalizePreviewSrc("")
+	if s.cameraMgr != nil {
+		cam.PTZSupported = s.cameraMgr.PTZCapability(id)
+		cam.PreviewDefault = s.cameraMgr.NormalizePreviewSrc("")
+	}
 	c.JSON(http.StatusOK, cam)
 }
 
@@ -683,14 +910,15 @@ func (s *Server) updateCamera(c *gin.Context) {
 	}
 	camID := parseUint(id)
 
-	existing, err := s.cameraMgr.GetCamera(camID)
-	if err != nil {
+	existing, ok := s.lookupCameraScoped(c, camID)
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
 		return
 	}
 
 	cam := req.toModel()
 	cam.ID = existing.ID
+	cam.TenantID = existing.TenantID
 	cam.CreatedAt = existing.CreatedAt
 	cam.UpdatedAt = existing.UpdatedAt
 	cam.Status = existing.Status
@@ -773,13 +1001,30 @@ func (s *Server) updateCamera(c *gin.Context) {
 		cam.StreamUriUpdatedAt = nil
 	}
 
-	if req.Password == "" {
+	if req.Password == "" || req.Password == "********" {
 		cam.Password = existing.Password
 	}
-
-	if err := s.cameraMgr.UpdateCamera(cam); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if err := validateCameraProbeTarget(cam.IP); err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		return
+	}
+	if strings.TrimSpace(cam.OnvifAddress) != "" {
+		if err := validateCameraProbeTarget(cam.OnvifAddress); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
+	if s.cameraMgr != nil {
+		if err := s.cameraMgr.UpdateCamera(cam); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	} else if db := database.GetDB(); db != nil {
+		if err := db.Save(cam).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 	}
 
 	cam.Password = ""
@@ -787,17 +1032,32 @@ func (s *Server) updateCamera(c *gin.Context) {
 }
 
 func (s *Server) deleteCamera(c *gin.Context) {
-	id := c.Param("id")
-	if err := s.cameraMgr.DeleteCamera(parseUint(id)); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	id := parseUint(c.Param("id"))
+	if _, ok := s.lookupCameraScoped(c, id); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
 		return
+	}
+	if s.cameraMgr != nil {
+		if err := s.cameraMgr.DeleteCamera(id); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+	} else if db := database.GetDB(); db != nil {
+		if err := db.Delete(&models.Camera{}, id).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "deleted successfully"})
 }
 
 func (s *Server) getCameraStatus(c *gin.Context) {
-	id := c.Param("id")
-	inst, ok := s.cameraMgr.GetCameraStatus(parseUint(id))
+	id := parseUint(c.Param("id"))
+	if _, ok := s.lookupCameraScoped(c, id); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
+	inst, ok := s.cameraMgr.GetCameraStatus(id)
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
 		return
@@ -815,8 +1075,8 @@ func (s *Server) getCameraStatus(c *gin.Context) {
 
 func (s *Server) startCamera(c *gin.Context) {
 	id := parseUint(c.Param("id"))
-	cam, err := s.cameraMgr.GetCamera(id)
-	if err != nil {
+	cam, ok := s.lookupCameraScoped(c, id)
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
 		return
 	}
@@ -830,8 +1090,8 @@ func (s *Server) startCamera(c *gin.Context) {
 
 func (s *Server) stopCamera(c *gin.Context) {
 	id := parseUint(c.Param("id"))
-	cam, err := s.cameraMgr.GetCamera(id)
-	if err != nil {
+	cam, ok := s.lookupCameraScoped(c, id)
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
 		return
 	}
@@ -845,6 +1105,10 @@ func (s *Server) stopCamera(c *gin.Context) {
 
 func (s *Server) restartCamera(c *gin.Context) {
 	id := parseUint(c.Param("id"))
+	if _, ok := s.lookupCameraScoped(c, id); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
 	if err := s.cameraMgr.RestartCamera(id); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -854,6 +1118,10 @@ func (s *Server) restartCamera(c *gin.Context) {
 
 func (s *Server) takeSnapshot(c *gin.Context) {
 	id := parseUint(c.Param("id"))
+	if _, ok := s.lookupCameraScoped(c, id); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
 
 	path, err := s.cameraMgr.Snapshot(id)
 	if err != nil {
@@ -1439,6 +1707,10 @@ func (s *Server) persistConfig() error {
 
 func (s *Server) ptzControl(c *gin.Context) {
 	id := parseUint(c.Param("id"))
+	if _, ok := s.lookupCameraScoped(c, id); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
 	var req struct {
 		Command string  `json:"command" binding:"required"`
 		Speed   float64 `json:"speed"`
@@ -1468,6 +1740,10 @@ func (s *Server) ptzControl(c *gin.Context) {
 
 func (s *Server) listSnapshots(c *gin.Context) {
 	id := parseUint(c.Param("id"))
+	if _, ok := s.lookupCameraScoped(c, id); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "12"))
 
@@ -1493,6 +1769,9 @@ func (s *Server) listAllSnapshots(c *gin.Context) {
 	}
 
 	db := database.GetDB().Model(&models.Snapshot{}).Preload("Camera")
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		db = db.Where("tenant_id = ?", tid)
+	}
 	if cameraID := c.Query("camera_id"); cameraID != "" {
 		if id, err := strconv.ParseUint(cameraID, 10, 64); err == nil {
 			db = db.Where("camera_id = ?", id)
@@ -1535,11 +1814,15 @@ func (s *Server) listAllSnapshots(c *gin.Context) {
 func (s *Server) deleteSnapshot(c *gin.Context) {
 	id := parseUint(c.Param("id"))
 	var snap models.Snapshot
-	if err := database.GetDB().First(&snap, id).Error; err != nil {
+	q := database.GetDB()
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		q = q.Where("tenant_id = ?", tid)
+	}
+	if err := q.First(&snap, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "snapshot not found"})
 		return
 	}
-	if err := database.GetDB().Delete(&models.Snapshot{}, id).Error; err != nil {
+	if err := database.GetDB().Delete(&models.Snapshot{}, snap.ID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1555,7 +1838,11 @@ func (s *Server) deleteSnapshot(c *gin.Context) {
 
 func (s *Server) clearSnapshots(c *gin.Context) {
 	var snaps []models.Snapshot
-	if err := database.GetDB().Unscoped().Where("id > 0").Find(&snaps).Error; err != nil {
+	q := database.GetDB().Unscoped().Where("id > 0")
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		q = q.Where("tenant_id = ?", tid)
+	}
+	if err := q.Find(&snaps).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1571,7 +1858,11 @@ func (s *Server) clearSnapshots(c *gin.Context) {
 			logrus.Warnf("failed to delete snapshot file %s: %v", full, err)
 		}
 	}
-	if err := database.GetDB().Unscoped().Where("id > 0").Delete(&models.Snapshot{}).Error; err != nil {
+	delQ := database.GetDB().Unscoped().Where("id > 0")
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		delQ = delQ.Where("tenant_id = ?", tid)
+	}
+	if err := delQ.Delete(&models.Snapshot{}).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1580,14 +1871,29 @@ func (s *Server) clearSnapshots(c *gin.Context) {
 }
 
 func (s *Server) discoverCameras(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required for camera discovery"})
+		return
+	}
 	network := c.Query("network")
 	if network == "" {
 		// 未指定网段时优先用部署配置的扫描网段（VISION_SCAN_CIDRS）
-		if cidrs := s.cameraMgr.ScanCIDRList(); len(cidrs) > 0 {
-			network = cidrs[0]
-		} else {
+		if s.cameraMgr != nil {
+			if cidrs := s.cameraMgr.ScanCIDRList(); len(cidrs) > 0 {
+				network = cidrs[0]
+			}
+		}
+		if network == "" {
 			network = "192.168.1.0/24"
 		}
+	}
+	if err := validateScanCIDR(network); err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		return
+	}
+	if s.cameraMgr == nil {
+		c.JSON(http.StatusOK, gin.H{"data": []any{}})
+		return
 	}
 	devices, err := s.cameraMgr.DiscoverONVIFCameras(network)
 	if err != nil {
@@ -1598,11 +1904,14 @@ func (s *Server) discoverCameras(c *gin.Context) {
 }
 
 func (s *Server) discoverLAN(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required for LAN camera discovery"})
+		return
+	}
 	var req struct {
 		Timeout int `json:"timeout"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
-
 		req.Timeout = 10
 	}
 	if req.Timeout <= 0 {
@@ -1610,6 +1919,10 @@ func (s *Server) discoverLAN(c *gin.Context) {
 	}
 	if req.Timeout > 30 {
 		req.Timeout = 30
+	}
+	if s.cameraMgr == nil {
+		c.JSON(http.StatusOK, gin.H{"data": []any{}})
+		return
 	}
 
 	devices, err := s.cameraMgr.DiscoverLAN(req.Timeout)
@@ -1624,9 +1937,21 @@ func (s *Server) discoverLAN(c *gin.Context) {
 }
 
 func (s *Server) probeONVIFCamera(c *gin.Context) {
+	if !isSuperAdminContext(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required for camera probing"})
+		return
+	}
 	ip := c.Query("ip")
 	if ip == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "missing ip parameter"})
+		return
+	}
+	if err := validateCameraProbeTarget(ip); err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+		return
+	}
+	if s.cameraMgr == nil {
+		c.JSON(http.StatusOK, gin.H{"device": nil, "auth_required": false, "error": "camera manager offline"})
 		return
 	}
 
@@ -1662,10 +1987,31 @@ func (s *Server) listRecordings(c *gin.Context) {
 	start, _ := parseTimeParam(c.Query("start"))
 	end, _ := parseTimeParam(c.Query("end"))
 
-	recs, total, err := storage.NewRecordingManager().QueryRecordings(uint(cameraID), start, end, recordType, 1, 5000)
-	if err != nil {
+	q := database.GetDB().Model(&models.Recording{})
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		q = q.Where("tenant_id = ?", tid)
+	}
+	if cameraID != 0 {
+		q = q.Where("camera_id = ?", uint(cameraID))
+	}
+	if !start.IsZero() {
+		q = q.Where("end_time >= ?", start)
+	}
+	if !end.IsZero() {
+		q = q.Where("start_time <= ?", end)
+	}
+	if recordType != "" {
+		q = q.Where("record_type = ?", recordType)
+	}
+	var total int64
+	q.Count(&total)
+	var recs []models.Recording
+	if err := q.Order("start_time DESC").Limit(5000).Find(&recs).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+	if recs == nil {
+		recs = []models.Recording{}
 	}
 	c.JSON(http.StatusOK, gin.H{"data": recs, "total": total})
 }
@@ -1673,7 +2019,7 @@ func (s *Server) listRecordings(c *gin.Context) {
 func (s *Server) getRecording(c *gin.Context) {
 	id := parseUint(c.Param("id"))
 	rec, err := storage.NewRecordingManager().GetRecordingByID(id)
-	if err != nil {
+	if err != nil || !canAccessTenant(c, rec.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "recording not found"})
 		return
 	}
@@ -1683,7 +2029,7 @@ func (s *Server) getRecording(c *gin.Context) {
 func (s *Server) downloadRecording(c *gin.Context) {
 	id := parseUint(c.Param("id"))
 	rec, err := storage.NewRecordingManager().GetRecordingByID(id)
-	if err != nil {
+	if err != nil || !canAccessTenant(c, rec.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "recording not found"})
 		return
 	}
@@ -1701,7 +2047,7 @@ func (s *Server) downloadRecording(c *gin.Context) {
 func (s *Server) getRecordingFile(c *gin.Context) {
 	id := parseUint(c.Param("id"))
 	rec, err := storage.NewRecordingManager().GetRecordingByID(id)
-	if err != nil {
+	if err != nil || !canAccessTenant(c, rec.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "recording not found"})
 		return
 	}
@@ -1787,7 +2133,7 @@ func (s *Server) deleteRecording(c *gin.Context) {
 	id := parseUint(c.Param("id"))
 	rm := storage.NewRecordingManager()
 	rec, err := rm.GetRecordingByID(id)
-	if err != nil {
+	if err != nil || !canAccessTenant(c, rec.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "recording not found"})
 		return
 	}
@@ -1800,7 +2146,7 @@ func (s *Server) deleteRecording(c *gin.Context) {
 		logrus.Warnf("failed to delete recording file %s: %v", full, err)
 	}
 
-	if rec.StoragePath != "" {
+	if rec.StoragePath != "" && s.runtimeStorage != nil {
 		if wd := s.runtimeStorage.GetWebdav(); wd.Enabled && wd.URL != "" {
 			remotePath := filepath.Join(wd.BasePath, rec.StoragePath)
 			if err := webdav.NewClient(wd.URL, wd.Username, wd.Password).Delete(remotePath); err == nil {
@@ -1818,6 +2164,10 @@ func (s *Server) deleteRecording(c *gin.Context) {
 
 func (s *Server) listCameraRecordings(c *gin.Context) {
 	cameraID := parseUint(c.Param("cameraId"))
+	if _, ok := s.lookupCameraScoped(c, cameraID); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
 	recordType := c.Query("record_type")
 	start, _ := parseTimeParam(c.Query("start"))
 	end, _ := parseTimeParam(c.Query("end"))
@@ -1841,6 +2191,10 @@ func (s *Server) listCameraRecordings(c *gin.Context) {
 
 func (s *Server) getRecordingSegments(c *gin.Context) {
 	cameraID := parseUint(c.Param("cameraId"))
+	if _, ok := s.lookupCameraScoped(c, cameraID); !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "camera not found"})
+		return
+	}
 	start, _ := parseTimeParam(c.Query("start"))
 	end, _ := parseTimeParam(c.Query("end"))
 
@@ -1956,6 +2310,9 @@ func (s *Server) listAlerts(c *gin.Context) {
 	}
 
 	query := database.GetDB().Model(&models.Alert{})
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		query = query.Where("tenant_id = ?", tid)
+	}
 
 	if v := c.Query("camera_id"); v != "" {
 		if id, err := strconv.ParseUint(v, 10, 64); err == nil {
@@ -2006,7 +2363,7 @@ func (s *Server) getAlert(c *gin.Context) {
 	l := LocaleFromContext(c)
 	id := parseUint(c.Param("id"))
 	var alert models.Alert
-	if err := database.GetDB().First(&alert, id).Error; err != nil {
+	if err := database.GetDB().First(&alert, id).Error; err != nil || !canAccessTenant(c, alert.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": TEnv(l, "alert.notfound")})
 		return
 	}
@@ -2018,7 +2375,7 @@ func (s *Server) acknowledgeAlert(c *gin.Context) {
 	l := LocaleFromContext(c)
 	id := parseUint(c.Param("id"))
 	var alert models.Alert
-	if err := database.GetDB().First(&alert, id).Error; err != nil {
+	if err := database.GetDB().First(&alert, id).Error; err != nil || !canAccessTenant(c, alert.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": TEnv(l, "alert.notfound")})
 		return
 	}
@@ -2043,7 +2400,7 @@ func (s *Server) resolveAlert(c *gin.Context) {
 	l := LocaleFromContext(c)
 	id := parseUint(c.Param("id"))
 	var alert models.Alert
-	if err := database.GetDB().First(&alert, id).Error; err != nil {
+	if err := database.GetDB().First(&alert, id).Error; err != nil || !canAccessTenant(c, alert.TenantID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": TEnv(l, "alert.notfound")})
 		return
 	}
@@ -2062,7 +2419,12 @@ func (s *Server) resolveAlert(c *gin.Context) {
 func (s *Server) deleteAlert(c *gin.Context) {
 	l := LocaleFromContext(c)
 	id := parseUint(c.Param("id"))
-	if err := database.GetDB().Delete(&models.Alert{}, id).Error; err != nil {
+	var alert models.Alert
+	if err := database.GetDB().First(&alert, id).Error; err != nil || !canAccessTenant(c, alert.TenantID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": TEnv(l, "alert.notfound")})
+		return
+	}
+	if err := database.GetDB().Delete(&models.Alert{}, alert.ID).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -2071,7 +2433,11 @@ func (s *Server) deleteAlert(c *gin.Context) {
 
 func (s *Server) clearAlerts(c *gin.Context) {
 	l := LocaleFromContext(c)
-	result := database.GetDB().Unscoped().Where("id > 0").Delete(&models.Alert{})
+	q := database.GetDB().Unscoped().Where("id > 0")
+	if tid, superAdmin := currentTenantScope(c); !superAdmin {
+		q = q.Where("tenant_id = ?", tid)
+	}
+	result := q.Delete(&models.Alert{})
 	if result.Error != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": result.Error.Error()})
 		return
@@ -2090,11 +2456,40 @@ func (s *Server) triggerCleanup(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "cleanup completed (checked by retention days and max storage usage)"})
 }
 
+func redactAlertConfig(ac config.AlertConfig) config.AlertConfig {
+	if ac.Channels.Email.Password != "" {
+		ac.Channels.Email.Password = "********"
+	}
+	if ac.Channels.SMS.SecretKey != "" {
+		ac.Channels.SMS.SecretKey = "********"
+	}
+	return ac
+}
+
+func (s *Server) redactStorageConfig() config.StorageConfig {
+	st := config.StorageConfig{
+		Local:  s.currentStorageSettings(),
+		Webdav: s.currentWebdavSettings(),
+		MinIO:  s.currentMinIOSettings(),
+	}
+	if st.Webdav.Password != "" {
+		st.Webdav.Password = "********"
+	}
+	if st.MinIO.SecretKey != "" {
+		st.MinIO.SecretKey = "********"
+	}
+	return st
+}
+
 func (s *Server) getAlertConfig(c *gin.Context) {
-	c.JSON(http.StatusOK, s.cfg.Alert)
+	c.JSON(http.StatusOK, redactAlertConfig(s.cfg.Alert))
 }
 
 func (s *Server) updateAlertConfig(c *gin.Context) {
+	if role, _ := c.Get("role"); role != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+		return
+	}
 
 	var req struct {
 		Enabled  *bool `json:"enabled"`
@@ -2109,6 +2504,13 @@ func (s *Server) updateAlertConfig(c *gin.Context) {
 		return
 	}
 
+	if req.Channels != nil && req.Channels.Webhook != nil && strings.TrimSpace(req.Channels.Webhook.URL) != "" {
+		if err := validateCameraProbeTarget(req.Channels.Webhook.URL); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	}
+
 	if req.Enabled != nil {
 		s.cfg.Alert.Enabled = *req.Enabled
 	}
@@ -2117,10 +2519,18 @@ func (s *Server) updateAlertConfig(c *gin.Context) {
 			s.cfg.Alert.Channels.Webhook = *req.Channels.Webhook
 		}
 		if req.Channels.Email != nil {
-			s.cfg.Alert.Channels.Email = *req.Channels.Email
+			em := *req.Channels.Email
+			if em.Password == "" || em.Password == "********" {
+				em.Password = s.cfg.Alert.Channels.Email.Password
+			}
+			s.cfg.Alert.Channels.Email = em
 		}
 		if req.Channels.SMS != nil {
-			s.cfg.Alert.Channels.SMS = *req.Channels.SMS
+			sms := *req.Channels.SMS
+			if sms.SecretKey == "" || sms.SecretKey == "********" {
+				sms.SecretKey = s.cfg.Alert.Channels.SMS.SecretKey
+			}
+			s.cfg.Alert.Channels.SMS = sms
 		}
 	}
 
@@ -2136,6 +2546,10 @@ func (s *Server) updateAlertConfig(c *gin.Context) {
 }
 
 func (s *Server) sendTestAlert(c *gin.Context) {
+	if role, _ := c.Get("role"); role != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+		return
+	}
 
 	var req struct {
 		Channel string                     `json:"channel" binding:"required"`
@@ -2147,6 +2561,12 @@ func (s *Server) sendTestAlert(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	if req.Webhook != nil && strings.TrimSpace(req.Webhook.URL) != "" {
+		if err := validateCameraProbeTarget(req.Webhook.URL); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+	}
 
 	var override *config.AlertConfig
 	if req.Webhook != nil || req.Email != nil || req.SMS != nil {
@@ -2155,10 +2575,18 @@ func (s *Server) sendTestAlert(c *gin.Context) {
 			base.Channels.Webhook = *req.Webhook
 		}
 		if req.Email != nil {
-			base.Channels.Email = *req.Email
+			em := *req.Email
+			if em.Password == "" || em.Password == "********" {
+				em.Password = s.cfg.Alert.Channels.Email.Password
+			}
+			base.Channels.Email = em
 		}
 		if req.SMS != nil {
-			base.Channels.SMS = *req.SMS
+			sms := *req.SMS
+			if sms.SecretKey == "" || sms.SecretKey == "********" {
+				sms.SecretKey = s.cfg.Alert.Channels.SMS.SecretKey
+			}
+			base.Channels.SMS = sms
 		}
 		override = &base
 	}
@@ -2172,7 +2600,6 @@ func (s *Server) sendTestAlert(c *gin.Context) {
 }
 
 func (s *Server) getSystemConfig(c *gin.Context) {
-
 	c.JSON(http.StatusOK, gin.H{
 		"server": gin.H{
 			"name":      s.cfg.Server.Name,
@@ -2182,12 +2609,16 @@ func (s *Server) getSystemConfig(c *gin.Context) {
 			"mode":      s.cfg.Server.Mode,
 			"log_level": s.cfg.Logging.Level,
 		},
-		"storage": s.cfg.Storage,
+		"storage": s.redactStorageConfig(),
 		"camera":  s.cfg.Camera,
 	})
 }
 
 func (s *Server) updateSystemConfig(c *gin.Context) {
+	if role, _ := c.Get("role"); role != "admin" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+		return
+	}
 	var req struct {
 		Server struct {
 			Name     string `json:"name"`

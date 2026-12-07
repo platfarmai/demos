@@ -4,6 +4,7 @@
 package pfcrypto
 
 import (
+	"bufio"
 	"bytes"
 	"crypto"
 	"crypto/aes"
@@ -25,6 +26,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -189,31 +191,114 @@ type Config struct {
 	ServiceTokenPublicKey *rsa.PublicKey
 }
 
+const (
+	maxNonceLength  = 128
+	maxNonceEntries = 16384
+)
+
 type bufferedWriter struct {
 	gin.ResponseWriter
-	buf bytes.Buffer
+	buf         bytes.Buffer
+	statusCode  int
+	wroteHeader bool
+	passthrough bool
+}
+
+func (w *bufferedWriter) isStreaming() bool {
+	if w.passthrough {
+		return true
+	}
+	if strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream") {
+		w.passthrough = true
+		return true
+	}
+	return false
+}
+
+func (w *bufferedWriter) WriteHeader(code int) {
+	if w.isStreaming() {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	w.statusCode = code
+	w.wroteHeader = true
+}
+
+func (w *bufferedWriter) WriteHeaderNow() {
+	if w.isStreaming() {
+		w.ResponseWriter.WriteHeaderNow()
+	}
+}
+
+func (w *bufferedWriter) Status() int {
+	if w.passthrough {
+		return w.ResponseWriter.Status()
+	}
+	if w.wroteHeader {
+		return w.statusCode
+	}
+	return w.ResponseWriter.Status()
+}
+
+func (w *bufferedWriter) Size() int {
+	if w.passthrough {
+		return w.ResponseWriter.Size()
+	}
+	return w.buf.Len()
 }
 
 func (w *bufferedWriter) Write(b []byte) (int, error) {
+	if w.isStreaming() {
+		if w.wroteHeader {
+			w.wroteHeader = false
+			w.ResponseWriter.WriteHeader(w.statusCode)
+		}
+		return w.ResponseWriter.Write(b)
+	}
+	if !w.wroteHeader {
+		w.statusCode = http.StatusOK
+		w.wroteHeader = true
+	}
 	return w.buf.Write(b)
 }
 
 func (w *bufferedWriter) WriteString(s string) (int, error) {
+	if w.isStreaming() {
+		if w.wroteHeader {
+			w.wroteHeader = false
+			w.ResponseWriter.WriteHeader(w.statusCode)
+		}
+		return w.ResponseWriter.WriteString(s)
+	}
+	if !w.wroteHeader {
+		w.statusCode = http.StatusOK
+		w.wroteHeader = true
+	}
 	return w.buf.WriteString(s)
 }
 
-func loadServiceRSAPublicKey(explicit *rsa.PublicKey) *rsa.PublicKey {
-	if explicit != nil {
-		return explicit
+// Unwrap exposes the underlying http.ResponseWriter for http.ResponseController.
+func (w *bufferedWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *bufferedWriter) Flush() {
+	if w.isStreaming() {
+		w.ResponseWriter.Flush()
 	}
-	path := strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEY_FILE"))
-	if path == "" {
-		path = "/pf/jwt.pub"
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
+}
+
+func (w *bufferedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.passthrough = true
+	return w.ResponseWriter.Hijack()
+}
+
+type serviceKeyRing struct {
+	current *rsa.PublicKey
+	byKID   map[string]*rsa.PublicKey
+}
+
+func parseRSAPublicKeyPEM(raw []byte) *rsa.PublicKey {
 	block, _ := pem.Decode(raw)
 	if block == nil {
 		return nil
@@ -229,8 +314,46 @@ func loadServiceRSAPublicKey(explicit *rsa.PublicKey) *rsa.PublicKey {
 	return nil
 }
 
-func isVerifiedServiceToken(authHeader string, pub *rsa.PublicKey, now int64) bool {
-	if pub == nil || !strings.HasPrefix(authHeader, "Bearer ") {
+func loadServiceRSAPublicKey(explicit *rsa.PublicKey) *rsa.PublicKey {
+	if explicit != nil {
+		return explicit
+	}
+	path := strings.TrimSpace(os.Getenv("JWT_PUBLIC_KEY_FILE"))
+	if path == "" {
+		path = "/pf/jwt.pub"
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return parseRSAPublicKeyPEM(raw)
+}
+
+func loadServiceRSAPublicKeys(explicit *rsa.PublicKey) serviceKeyRing {
+	ring := serviceKeyRing{
+		current: loadServiceRSAPublicKey(explicit),
+		byKID:   map[string]*rsa.PublicKey{},
+	}
+	if dir := strings.TrimSpace(os.Getenv("JWT_EXTRA_PUB_DIR")); dir != "" {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".pub") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				continue
+			}
+			if pk := parseRSAPublicKeyPEM(raw); pk != nil {
+				ring.byKID[strings.TrimSuffix(e.Name(), ".pub")] = pk
+			}
+		}
+	}
+	return ring
+}
+
+func isVerifiedServiceToken(authHeader string, ring serviceKeyRing, now int64) bool {
+	if (ring.current == nil && len(ring.byKID) == 0) || !strings.HasPrefix(authHeader, "Bearer ") {
 		return false
 	}
 	tok := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
@@ -244,8 +367,18 @@ func isVerifiedServiceToken(authHeader string, pub *rsa.PublicKey, now int64) bo
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
+		KID string `json:"kid"`
 	}
 	if json.Unmarshal(hdrJSON, &hdr) != nil || hdr.Alg != "RS256" {
+		return false
+	}
+	pub := ring.current
+	if hdr.KID != "" {
+		if rotated := ring.byKID[hdr.KID]; rotated != nil {
+			pub = rotated
+		}
+	}
+	if pub == nil {
 		return false
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
@@ -305,13 +438,17 @@ func isDirectPrivatePeer(r *http.Request) bool {
 // either a direct private/loopback connection inside core-net without gateway X-Forwarded-* headers,
 // or a call authenticated by an RS256-verified pf-auth service JWT (tokenType="service").
 func IsInternalEastWestRequest(c *gin.Context, pub *rsa.PublicKey) bool {
+	return isInternalEastWestWithRing(c, loadServiceRSAPublicKeys(pub))
+}
+
+func isInternalEastWestWithRing(c *gin.Context, ring serviceKeyRing) bool {
 	if c == nil {
 		return false
 	}
 	if isDirectPrivatePeer(c.Request) {
 		return true
 	}
-	return isVerifiedServiceToken(c.GetHeader("Authorization"), pub, time.Now().Unix())
+	return isVerifiedServiceToken(c.GetHeader("Authorization"), ring, time.Now().Unix())
 }
 
 func isExemptPath(reqPath string, extra []string) bool {
@@ -349,7 +486,7 @@ func Middleware(cfg Config) gin.HandlerFunc {
 	}
 	keyHash := sha256.Sum256([]byte(cfg.Secret))
 	key32 := keyHash[:]
-	servicePub := loadServiceRSAPublicKey(cfg.ServiceTokenPublicKey)
+	serviceRing := loadServiceRSAPublicKeys(cfg.ServiceTokenPublicKey)
 
 	var (
 		nonceMu sync.Mutex
@@ -357,20 +494,34 @@ func Middleware(cfg Config) gin.HandlerFunc {
 	)
 
 	checkNonce := func(nonce string, now int64) bool {
-		if nonce == "" {
+		if nonce == "" || len(nonce) > maxNonceLength {
 			return false
 		}
 		nonceMu.Lock()
 		defer nonceMu.Unlock()
-		if len(nonces) > 4096 {
+		if exp, seen := nonces[nonce]; seen && exp >= now {
+			return false
+		}
+		if _, exists := nonces[nonce]; !exists && len(nonces) >= maxNonceEntries {
 			for k, exp := range nonces {
 				if exp < now {
 					delete(nonces, k)
 				}
 			}
-		}
-		if exp, seen := nonces[nonce]; seen && exp >= now {
-			return false
+			for len(nonces) >= maxNonceEntries {
+				var oldestKey string
+				var oldestExp int64 = math.MaxInt64
+				for k, exp := range nonces {
+					if exp < oldestExp {
+						oldestExp = exp
+						oldestKey = k
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(nonces, oldestKey)
+			}
 		}
 		nonces[nonce] = now + maxSkew + 30
 		return true
@@ -385,7 +536,7 @@ func Middleware(cfg Config) gin.HandlerFunc {
 				c.Next()
 				return
 			}
-			isInternal := !cfg.DisableInternalBypass && IsInternalEastWestRequest(c, servicePub)
+			isInternal := !cfg.DisableInternalBypass && isInternalEastWestWithRing(c, serviceRing)
 			if isInternal && !explicitAcceptEnc {
 				// East-West internal plaintext fast path: zero buffering, zero AES-GCM CPU cost.
 				c.Set("pf_crypto_internal_bypass", true)
@@ -418,18 +569,23 @@ func Middleware(cfg Config) gin.HandlerFunc {
 				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid encrypted envelope"})
 				return
 			}
+			if len(env.Nonce) > maxNonceLength {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "nonce exceeds maximum length"})
+				return
+			}
 			now := time.Now().Unix()
 			if env.TS == 0 || int64(math.Abs(float64(now-env.TS))) > maxSkew {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "encrypted request timestamp expired"})
 				return
 			}
-			if !checkNonce(env.Nonce, now) {
-				c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "replay detected"})
-				return
-			}
+			// Verify authenticated AES-256-GCM tag BEFORE recording nonce so forged envelopes never allocate memory in nonces!
 			plain, derr := DecryptAESGCM(key32, env)
 			if derr != nil {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "decrypt request failed"})
+				return
+			}
+			if !checkNonce(env.Nonce, now) {
+				c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "replay detected"})
 				return
 			}
 			c.Request.Body = io.NopCloser(bytes.NewReader(plain))
@@ -437,19 +593,31 @@ func Middleware(cfg Config) gin.HandlerFunc {
 			c.Request.Header.Set("Content-Type", "application/json; charset=utf-8")
 		}
 
-		if !wantEncResp {
+		if !wantEncResp ||
+			strings.EqualFold(strings.TrimSpace(c.GetHeader("Upgrade")), "websocket") ||
+			strings.Contains(strings.ToLower(c.GetHeader("Accept")), "text/event-stream") {
 			c.Next()
 			return
 		}
 
-		bw := &bufferedWriter{ResponseWriter: c.Writer}
+		bw := &bufferedWriter{ResponseWriter: c.Writer, statusCode: http.StatusOK}
 		c.Writer = bw
 		c.Next()
+
+		c.Writer = bw.ResponseWriter
+		if bw.passthrough {
+			return
+		}
 
 		status := bw.Status()
 		ct := bw.Header().Get("Content-Type")
 		rawOut := bw.buf.Bytes()
-		c.Writer = bw.ResponseWriter
+
+		if strings.Contains(strings.ToLower(ct), "text/event-stream") {
+			c.Writer.WriteHeader(status)
+			_, _ = c.Writer.Write(rawOut)
+			return
+		}
 
 		if status >= 200 && status < 300 && strings.Contains(strings.ToLower(ct), "json") && len(rawOut) > 0 {
 			if envOut, err := EncryptAESGCM(key32, kid, rawOut); err == nil {

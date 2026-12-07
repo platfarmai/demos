@@ -111,7 +111,7 @@ func canOverrideTenant(claims *pfauth.Claims) bool {
 	if claims == nil {
 		return false
 	}
-	return claims.Role == "admin" || claims.TokenType == "service"
+	return claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.CallerSvc == "")
 }
 
 func resolveTenantID(c *gin.Context, claims *pfauth.Claims, bodyTenantID int) int {
@@ -145,13 +145,13 @@ func requireAuth(c *gin.Context) (*pfauth.Claims, bool) {
 	return claims, true
 }
 
-func requireAdmin(c *gin.Context) (*pfauth.Claims, bool) {
+func requireSuperAdmin(c *gin.Context) (*pfauth.Claims, bool) {
 	claims, ok := requireAuth(c)
 	if !ok {
 		return nil, false
 	}
-	if claims.Role != "admin" {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role required"})
+	if !canOverrideTenant(claims) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "platform superadmin required"})
 		return nil, false
 	}
 	return claims, true
@@ -279,40 +279,81 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		c.JSON(http.StatusOK, res)
 	})
 
-	// 4. 支付网关异步回调（配置 SUB_WEBHOOK_SECRET 时强制校验 X-Sub-Secret 头或 HMAC-SHA256 签名）
+	// 4. 支付网关异步回调（仅放行认证的 svc-pay 服务令牌，或非空 SUB_WEBHOOK_SECRET / PAY_WEBHOOK_SECRET 签名头，严禁空密钥放行！）
 	r.POST(mount+"/webhook/pay", func(c *gin.Context) {
 		rawBody, rErr := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
 		if rErr != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "read webhook body failed"})
 			return
 		}
-		secret := os.Getenv("SUB_WEBHOOK_SECRET")
-		sigHdr := c.GetHeader("X-Sub-Secret")
-		if sigHdr == "" {
-			sigHdr = c.GetHeader("X-Pay-Signature")
+
+		authorized := false
+		if claims, authErr := identity(c); authErr == nil && claims != nil {
+			if (claims.TokenType == "service" && claims.CallerSvc == "" && claims.Svc == "svc-pay") || claims.IsSuperAdmin() {
+				authorized = true
+			}
 		}
-		if !verifyWebhookSecret(secret, sigHdr, rawBody) {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid webhook signature or secret"})
+		if !authorized {
+			headers := []string{
+				c.GetHeader("X-PF-Webhook-Secret"),
+				c.GetHeader("X-PF-Pay-Signature"),
+				c.GetHeader("X-Sub-Secret"),
+				c.GetHeader("X-Pay-Signature"),
+			}
+			secrets := []string{
+				os.Getenv("SUB_WEBHOOK_SECRET"),
+				os.Getenv("PAY_WEBHOOK_SECRET"),
+			}
+			for _, sec := range secrets {
+				if strings.TrimSpace(sec) == "" {
+					continue
+				}
+				for _, hdr := range headers {
+					if strings.TrimSpace(hdr) != "" && verifyWebhookSecret(sec, hdr, rawBody) {
+						authorized = true
+						break
+					}
+				}
+				if authorized {
+					break
+				}
+			}
+		}
+		if !authorized {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized webhook: valid svc-pay service token or webhook secret required"})
 			return
 		}
 
 		var payload struct {
 			OrderNo    string `json:"orderNo"`
+			MchOrderNo string `json:"mchOrderNo"`
 			BizOrderNo string `json:"bizOrderNo"`
 			PayOrderNo string `json:"payOrderNo"`
+			State      string `json:"state"`
 			Status     string `json:"status"`
+			Amount     int64  `json:"amount"`
 		}
 		if err := json.Unmarshal(rawBody, &payload); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook json"})
 			return
 		}
-		if st := strings.ToLower(strings.TrimSpace(payload.Status)); st != "" &&
-			st != "paid" && st != "succeeded" && st != "success" && st != "completed" {
+		effStatus := strings.ToLower(strings.TrimSpace(payload.State))
+		if effStatus == "" {
+			effStatus = strings.ToLower(strings.TrimSpace(payload.Status))
+		}
+		if effStatus == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "missing payment state/status"})
+			return
+		}
+		if effStatus != "paid" && effStatus != "succeeded" && effStatus != "success" && effStatus != "completed" {
 			c.JSON(http.StatusOK, gin.H{"ok": true, "ignored": true})
 			return
 		}
 
-		targetOrderNo := strings.TrimSpace(payload.BizOrderNo)
+		targetOrderNo := strings.TrimSpace(payload.MchOrderNo)
+		if targetOrderNo == "" {
+			targetOrderNo = strings.TrimSpace(payload.BizOrderNo)
+		}
 		upstreamPayNo := strings.TrimSpace(payload.PayOrderNo)
 		if targetOrderNo == "" {
 			targetOrderNo = strings.TrimSpace(payload.OrderNo)
@@ -320,10 +361,14 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			upstreamPayNo = strings.TrimSpace(payload.OrderNo)
 		}
 
-		fRes, fErr := fulfillOrder(requestContextWithTrace(c), db, pfc, targetOrderNo, "webhook:svc-pay", upstreamPayNo)
+		fRes, fErr := fulfillOrderWithAmountCheck(requestContextWithTrace(c), db, pfc, targetOrderNo, "webhook:svc-pay", upstreamPayNo, payload.Amount)
 		if fErr != nil {
 			if errors.Is(fErr, errOrderNotFound) {
 				c.JSON(http.StatusNotFound, gin.H{"error": fErr.Error()})
+				return
+			}
+			if errors.Is(fErr, errAmountMismatch) {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fErr.Error()})
 				return
 			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": fErr.Error()})
@@ -375,13 +420,14 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 	// 6. Inertia + Vue 3 套餐与订阅控制台
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
-		isAdmin := authErr == nil && claims != nil && claims.Role == "admin"
+		isSuperAdmin := authErr == nil && claims != nil && canOverrideTenant(claims)
+		hasExplicitTenant := strings.TrimSpace(c.Query("tenantId")) != ""
 		tenantID := resolveTenantID(c, claims, 0)
 		reqCtx := requestContextWithTrace(c)
 
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"plans": pfinertia.LazyOnVisit(func(_ *gin.Context) (any, error) {
-				return listPlans(db, !isAdmin)
+				return listPlans(db, !isSuperAdmin)
 			}),
 			"currentSub": pfinertia.LazyOnVisit(func(_ *gin.Context) (any, error) {
 				if authErr != nil || claims == nil {
@@ -395,14 +441,14 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				}
 				var rows []SubOrder
 				q := db.Order("created_at DESC").Limit(100)
-				if !isAdmin {
+				if !isSuperAdmin || hasExplicitTenant {
 					q = q.Where("tenant_id = ?", tenantID)
 				}
 				err := q.Find(&rows).Error
 				return rows, err
 			}),
 			"redeemCodes": pfinertia.LazyOnVisit(func(_ *gin.Context) (any, error) {
-				if !isAdmin {
+				if !isSuperAdmin {
 					return []SubRedeemCode{}, nil
 				}
 				var rows []SubRedeemCode
@@ -415,7 +461,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				}
 				var rows []SubRedemption
 				q := db.Order("created_at DESC").Limit(50)
-				if !isAdmin {
+				if !isSuperAdmin || hasExplicitTenant {
 					q = q.Where("tenant_id = ?", tenantID)
 				}
 				err := q.Find(&rows).Error
@@ -424,11 +470,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 	})
 
-	// 7. 管理员接口（商业化套餐维护、订单人工确认/沙箱模拟履约、批量制卡与吊销）
+	// 7. 平台超管接口（商业化套餐维护、订单人工确认/沙箱模拟履约、批量制卡与吊销）
 	adminAPI := r.Group(mount + "/admin")
 	{
 		adminAPI.PUT("/plans/:code", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			if _, ok := requireSuperAdmin(c); !ok {
 				return
 			}
 			code := strings.ToLower(strings.TrimSpace(c.Param("code")))
@@ -508,7 +554,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 
 		adminAPI.DELETE("/plans/:code", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			if _, ok := requireSuperAdmin(c); !ok {
 				return
 			}
 			code := strings.ToLower(strings.TrimSpace(c.Param("code")))
@@ -524,7 +570,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 
 		adminAPI.POST("/orders/:orderNo/fulfill", func(c *gin.Context) {
-			claims, ok := requireAdmin(c)
+			claims, ok := requireSuperAdmin(c)
 			if !ok {
 				return
 			}
@@ -542,7 +588,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 
 		adminAPI.POST("/redeem-codes/batch", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			if _, ok := requireSuperAdmin(c); !ok {
 				return
 			}
 			var in BatchGenerateInput
@@ -568,7 +614,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 
 		adminAPI.DELETE("/redeem-codes/:code", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			if _, ok := requireSuperAdmin(c); !ok {
 				return
 			}
 			code := strings.ToUpper(strings.TrimSpace(c.Param("code")))

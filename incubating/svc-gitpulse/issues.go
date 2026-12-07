@@ -39,9 +39,10 @@ func scanIssue(row interface{ Scan(...any) error }) (issueOut, error) {
 
 func listIssuesHandler(db *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		tid := currentTenantID(c)
 		q := issueSelect
-		args := []any{}
-		where := []string{}
+		args := []any{tid}
+		where := []string{"r.tenant_id=$1"}
 		if rid, err := strconv.ParseInt(c.Query("repoId"), 10, 64); err == nil && rid > 0 {
 			args = append(args, rid)
 			where = append(where, "i.repo_id=$"+strconv.Itoa(len(args)))
@@ -86,6 +87,11 @@ func createIssueHandler(db *pgxpool.Pool, ai *aiClient) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
+		tid := currentTenantID(c)
+		if _, err := getRepoForTenant(ctx, db, tid, in.RepoID); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+			return
+		}
 		var id int64
 		err := db.QueryRow(ctx, `INSERT INTO issues (repo_id, title, description, created_by, created_by_name)
 			VALUES ($1,$2,$3,$4,$5) RETURNING id`,
@@ -94,7 +100,7 @@ func createIssueHandler(db *pgxpool.Pool, ai *aiClient) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
-		issue, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1", id))
+		issue, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1 AND r.tenant_id=$2", id, tid))
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -110,7 +116,8 @@ func getIssueHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
-		issue, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1", id))
+		tid := currentTenantID(c)
+		issue, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1 AND r.tenant_id=$2", id, tid))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "issue 不存在"})
 			return
@@ -160,10 +167,11 @@ func confirmMatchHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
+		tid := currentTenantID(c)
 		var commitAt, createdAt time.Time
 		err := db.QueryRow(ctx, `SELECT cm.committed_at, i.created_at
-			FROM issue_commits ic JOIN commits cm ON cm.id=ic.commit_id JOIN issues i ON i.id=ic.issue_id
-			WHERE ic.id=$1 AND ic.issue_id=$2`, matchID, issueID).Scan(&commitAt, &createdAt)
+			FROM issue_commits ic JOIN commits cm ON cm.id=ic.commit_id JOIN issues i ON i.id=ic.issue_id JOIN repos r ON r.id=i.repo_id
+			WHERE ic.id=$1 AND ic.issue_id=$2 AND r.tenant_id=$3`, matchID, issueID, tid).Scan(&commitAt, &createdAt)
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "关联记录不存在"})
 			return
@@ -197,6 +205,11 @@ func rejectMatchHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
+		tid := currentTenantID(c)
+		if _, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1 AND r.tenant_id=$2", issueID, tid)); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "issue 不存在"})
+			return
+		}
 		if _, err := db.Exec(ctx, `UPDATE issue_commits SET status='rejected'
 			WHERE id=$1 AND issue_id=$2`, matchID, issueID); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -224,11 +237,16 @@ func patchIssueHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
+		tid := currentTenantID(c)
+		if _, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1 AND r.tenant_id=$2", id, tid)); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "issue 不存在"})
+			return
+		}
 		if _, err := db.Exec(ctx, `UPDATE issues SET status=$1 WHERE id=$2`, in.Status, id); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		issue, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1", id))
+		issue, err := scanIssue(db.QueryRow(ctx, issueSelect+" WHERE i.id=$1 AND r.tenant_id=$2", id, tid))
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "issue 不存在"})
 			return

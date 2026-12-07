@@ -1,0 +1,137 @@
+# svc-catalog — 通用多租户商品目录、微元级阶梯锁价与原子库存预占引擎插件
+# 核心能力（100% 领域无关，适用于实物电商、数字商品、SaaS 增值服务与组合套餐）：
+#   1. 多租户商品与 SKU 目录管理（goods / digital / service / bundle），零浮点微元整数定价（1 USD = 1,000,000 micros）与阶梯批量折扣；
+#   2. 防篡改 HMAC-SHA256 无状态限时锁价令牌（q1.<claims>.<sig>），客户端无法改价或改量，过期自动失效；
+#   3. 原子防超卖库存预占（UPDATE ... WHERE available >= ?）+ 唯一 quote_id 防重放 + 释放/核销闭环，直连 svc-pay 发起多渠道收银；
+#   4. 生态原生联动：svc-config 动态密钥与加价率配置、svc-scout 采集入库（版本号单调保护 + 业务哈希去重 + price_locked 锁价保护）、svc-io 异步 .xlsx/CSV 导入导出与远程缩略图转存至 svc-file。
+manifest: v1
+id: svc-catalog
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/catalog
+  strip_path: false
+  public_routes:
+    - GET /public/*
+    - POST /public/quote
+    - POST /public/quote/verify
+    - POST /webhooks/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-config:read
+    - svc-audit:write
+  optional_calls:
+    - svc-pay:pay.order.write
+    - svc-io:io.write
+    - svc-io:io.read
+    - svc-scout:scout.read
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理商品目录、SKU 微元定价、阶梯折扣、同步规则与批量导入导出 }
+    - { name: operator, desc: 调整库存、释放预占单与发起锁价试算 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: catalog.read, desc: 查询商品目录、SKU 价格、阶梯折扣与预占状态 }
+    - { name: catalog.write, desc: 维护商品、SKU、同步规则及触发导入导出与情报同步 }
+    - { name: catalog.reserve, desc: 基于已签发锁价令牌执行原子库存预占、释放或直连收银台下单 }
+
+open_api:
+  - { route: "GET /api/catalog/public/items", scope: catalog.read }
+  - { route: "POST /api/catalog/public/quote", scope: catalog.read }
+  - { route: "POST /api/catalog/reservations", scope: catalog.reserve }
+
+mcp_tools:
+  - name: catalog.list_items
+    desc: 查询指定门店/租户下的在售商品目录、SKU 微元单价、库存上限与阶梯折扣表
+    route: GET /api/catalog/public/items
+    scope: catalog.read
+    input_schema:
+      type: object
+      properties:
+        tenantId: { type: integer }
+        storeKey: { type: string }
+        kind: { type: string, enum: [goods, digital, service, bundle] }
+        q: { type: string }
+  - name: catalog.quote_price
+    desc: 为指定商品 SKU 与购买数量计算微元整数总价与阶梯折扣，并签发限时防篡改锁价令牌 (q1.*)
+    route: POST /api/catalog/public/quote
+    scope: catalog.read
+    input_schema:
+      type: object
+      required: [variantId, amount]
+      properties:
+        tenantId: { type: integer }
+        storeKey: { type: string }
+        productSlug: { type: string }
+        variantId: { type: integer }
+        amount: { type: integer }
+  - name: catalog.trigger_import
+    desc: 触发 svc-io 异步批量导入任务，从 svc-file 读取 .xlsx/.csv 并回写商品与 SKU 目录
+    route: POST /api/catalog/io/import
+    scope: catalog.write
+    input_schema:
+      type: object
+      properties:
+        sourceFileId: { type: integer }
+        format: { type: string, enum: [xlsx, csv, jsonl] }
+        storeKey: { type: string }
+        rawContentB64: { type: string }
+        filename: { type: string }
+  - name: catalog.checkout_quote
+    desc: 核验限时锁价令牌、原子预占防超卖库存并直连 svc-pay 创建多渠道收银台支付订单
+    route: POST /api/catalog/checkout
+    scope: catalog.reserve
+    approval_required: true
+    input_schema:
+      type: object
+      required: [quoteToken]
+      properties:
+        quoteToken: { type: string }
+        channel: { type: string }
+        notifyUrl: { type: string }
+        subject: { type: string }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "商品与锁价"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - CATALOG_DATABASE_URL
+    - DATABASE_URL
+    - CATALOG_QUOTE_SECRET
+    - CATALOG_QUOTE_TTL_SECONDS
+    - CATALOG_DEFAULT_MARKUP_BPS
+    - CATALOG_INGEST_SECRET
+    - CATALOG_PAY_WEBHOOK_SECRET
+    - PAY_WEBHOOK_SECRET
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_catalog
+
+test:
+  command: /contract-test

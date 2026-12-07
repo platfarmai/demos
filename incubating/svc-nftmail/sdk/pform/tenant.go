@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 
 	"gorm.io/gorm"
 )
@@ -151,12 +152,15 @@ func (r *TenantRepo[T]) Updates(ctx context.Context, id any, values map[string]a
 	}
 	safe := make(map[string]any, len(values))
 	for k, v := range values {
-		if k == r.tenantCol || k == "TenantID" || k == "TenantId" {
+		if strings.EqualFold(k, r.tenantCol) || strings.EqualFold(k, "TenantID") {
 			continue
 		}
 		safe[k] = v
 	}
-	res := q.Where(r.base.pkColumn()+" = ?", id).Updates(safe)
+	if len(safe) == 0 {
+		return nil
+	}
+	res := q.Omit(r.tenantCol).Where(r.base.pkColumn()+" = ?", id).Updates(safe)
 	if res.Error != nil {
 		return res.Error
 	}
@@ -218,6 +222,16 @@ func bindEntityTenantID(entity any, tid int) error {
 				return ErrTenantMismatch
 			}
 			f.SetInt(int64(tid))
+			return nil
+		case reflect.Uint, reflect.Uint32, reflect.Uint64:
+			if tid < 0 {
+				return ErrTenantMismatch
+			}
+			cur := f.Uint()
+			if cur != 0 && cur != uint64(tid) {
+				return ErrTenantMismatch
+			}
+			f.SetUint(uint64(tid))
 			return nil
 		}
 	}

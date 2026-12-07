@@ -1,0 +1,139 @@
+# svc-desk — 全渠道客服座席与 SLA 履约工单台插件（100% 领域无关）
+# 核心能力：
+#   1. 座席在线状态、技能标签与路由队列（least_loaded / round_robin / manual），自动分配或落入抢单池，原子抢单/转单/结单负载核算；
+#   2. 全渠道统一收件箱 + AI Copilot 草稿：接入 svc-relay 全渠道消息、svc-realtime 实时推送、内部私信备注、svc-rag × svc-ai 智能回复草稿（带确定性降级）；
+#   3. SLA 履约工单 + 强制 svc-file 交付凭证闸门 + 访客免登录能力令牌追踪/确认 + svc-pay 按未履约比例自动退款与 svc-audit 审计。
+manifest: v1
+id: svc-desk
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/desk
+  strip_path: false
+  public_routes:
+    - GET /public/track/*
+    - POST /public/track/*/confirm
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-file:read
+    - svc-config:read
+    - svc-audit:write
+  optional_calls:
+    - svc-relay:relay.send
+    - svc-realtime:publish
+    - svc-pay:pay.refund.write
+    - svc-rag:rag.read
+    - svc-ai:call
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理客服队列、座席技能、SLA 规则、工单凭证策略与发起退款 }
+    - { name: agent, desc: 切换座席状态、抢单/转单/回复会话、推进履约进度与上传交付凭证 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: desk.read, desc: 查询座席、队列、会话消息与 SLA 履约工单详情 }
+    - { name: desk.write, desc: 创建或配置队列、座席与 SLA 履约工单 }
+    - { name: desk.agent, desc: 执行座席上线、会话抢单/转单/回复/结单、AI 草稿与工单履约交付 }
+    - { name: desk.refund, desc: 按未履约比例或指定金额通过 svc-pay 发起工单退款 }
+
+open_api:
+  - { route: "GET /api/desk/tickets", scope: desk.read }
+  - { route: "POST /api/desk/tickets", scope: desk.write }
+  - { route: "POST /api/desk/conversations/*/ai-draft", scope: desk.agent }
+  - { route: "POST /api/desk/tickets/*/refund", scope: desk.refund }
+
+mcp_tools:
+  - name: desk.list_tickets
+    desc: 查询当前租户下的 SLA 履约工单列表（支持按状态、队列、座席或订单号筛选）
+    route: GET /api/desk/tickets
+    scope: desk.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        status: { type: string, enum: [open, claimed, in_progress, delivered, closed, refunding, refunded, cancelled] }
+        queueKey: { type: string }
+        orderNo: { type: string }
+        q: { type: string }
+  - name: desk.ai_draft_reply
+    desc: 结合 svc-rag 企业知识库与 svc-ai 大模型，为指定全渠道客服会话生成带溯源引用的回复草稿
+    route: POST /api/desk/conversations/:convNo/ai-draft
+    scope: desk.agent
+    approval_required: false
+    input_schema:
+      type: object
+      required: [convNo]
+      properties:
+        convNo: { type: string, description: "会话编号" }
+        prompt: { type: string, description: "可选补充提示或客户问题覆写" }
+        collectionId: { type: integer, description: "可选覆盖 svc-rag 知识库 ID" }
+  - name: desk.assign_ticket
+    desc: 将指定 SLA 履约工单原子认领或指派给目标座席
+    route: POST /api/desk/tickets/:ticketNo/claim
+    scope: desk.agent
+    approval_required: false
+    input_schema:
+      type: object
+      required: [ticketNo]
+      properties:
+        ticketNo: { type: string, description: "工单编号" }
+        agentId: { type: integer, description: "可选目标座席 ID" }
+  - name: desk.trigger_refund
+    desc: 按未履约比例或指定金额通过 svc-pay 对 SLA 工单触发原路退款（资金高危操作，强制触发 svc-mesh 人工审批闸门）
+    route: POST /api/desk/tickets/:ticketNo/refund
+    scope: desk.refund
+    approval_required: true
+    input_schema:
+      type: object
+      required: [ticketNo, reason]
+      properties:
+        ticketNo: { type: string, description: "工单编号" }
+        refundCents: { type: integer, description: "可选显式退款金额（分）；省略时按未交付比例自动计算" }
+        reason: { type: string, description: "退款原因" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "客服与履约工单"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - DESK_DATABASE_URL
+    - DATABASE_URL
+    - DESK_REQUIRE_PROOF
+    - DESK_RELAY_URL
+    - DESK_PAY_URL
+    - DESK_RAG_URL
+    - DESK_AI_URL
+    - DESK_REALTIME_URL
+    - DESK_RAG_KB_ID
+    - DESK_AI_MODEL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_desk
+  schema: svc_desk
+
+test:
+  command: /contract-test

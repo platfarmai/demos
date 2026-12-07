@@ -6,7 +6,9 @@ require (
 	github.com/gin-gonic/gin v1.10.0
 	github.com/golang-jwt/jwt/v5 v5.2.1
 	github.com/platfarmai/sdk/go/pfauth v0.0.0
+	github.com/platfarmai/sdk/go/pfclient v0.0.0
 	github.com/platfarmai/sdk/go/pfinertia v0.0.0
+	github.com/platfarmai/sdk/go/pfnet v0.0.0
 	github.com/platfarmai/sdk/go/pform v0.0.0
 	gorm.io/gorm v1.31.2
 )
@@ -61,6 +63,8 @@ require (
 
 replace (
 	github.com/platfarmai/sdk/go/pfauth => ./sdk/pfauth
+	github.com/platfarmai/sdk/go/pfclient => ./sdk/pfclient
 	github.com/platfarmai/sdk/go/pfinertia => ./sdk/pfinertia
+	github.com/platfarmai/sdk/go/pfnet => ./sdk/pfnet
 	github.com/platfarmai/sdk/go/pform => ./sdk/pform
 )

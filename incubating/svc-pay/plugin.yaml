@@ -26,6 +26,16 @@ auth:
   accept_service_tokens:
     - "*"
 
+permissions:
+  needs_identity: true
+  calls:
+    - svc-billing:topup
+    - svc-audit:write
+  optional_calls:
+    - svc-sub:sub.write
+    - svc-catalog:catalog.reserve
+    - svc-realtime:publish
+
 limits:
   rate_per_minute: 600
 
@@ -64,12 +74,17 @@ mcp_tools:
     scope: pay.order.write
     input_schema:
       type: object
-      required: [bizOrderNo, amount, subject]
+      required: [mchOrderNo, ifCode, amount, subject]
       properties:
+        mchOrderNo: { type: string }
+        ifCode: { type: string }
         bizOrderNo: { type: string }
         channel: { type: string }
+        wayCode: { type: string }
         amount: { type: integer }
+        currency: { type: string }
         subject: { type: string }
+        notifyUrl: { type: string }
   - name: pay.refund
     desc: 对已支付订单发起原路全额或部分退款（资金高危操作，强制触发人工审批闸门）
     route: POST /api/pay/v1/refunds
@@ -77,9 +92,13 @@ mcp_tools:
     approval_required: true
     input_schema:
       type: object
-      required: [orderNo, amount, reason]
+      required: [payOrderNo, mchRefundNo, refundAmount]
       properties:
+        payOrderNo: { type: string }
         orderNo: { type: string }
+        mchOrderNo: { type: string }
+        mchRefundNo: { type: string }
+        refundAmount: { type: integer }
         amount: { type: integer }
         reason: { type: string }
   - name: pay.transfer
@@ -87,6 +106,18 @@ mcp_tools:
     route: POST /api/pay/v1/transfers
     scope: pay.transfer.write
     approval_required: true
+    input_schema:
+      type: object
+      required: [mchTransferNo, ifCode, amount, payeeAccount]
+      properties:
+        mchTransferNo: { type: string }
+        ifCode: { type: string }
+        amount: { type: integer }
+        currency: { type: string }
+        payeeAccount: { type: string }
+        payeeName: { type: string }
+        remark: { type: string }
+        idempotencyKey: { type: string }
 
 admin_ui:
   path: /console
@@ -99,9 +130,14 @@ runtime:
   outbound_proxy: optional  # 海外渠道 Stripe / PayPal 自动复用平台出网代理，国内微信/支付宝自动直连
   env:
     - PAY_DATABASE_URL
+    - DATABASE_URL
     - PAY_SECRET_KEY
+    - PAY_WEBHOOK_SECRET
     - PAY_PUBLIC_BASE
     - PAY_SANDBOX
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
 
 data:
   database: pf_svc_pay

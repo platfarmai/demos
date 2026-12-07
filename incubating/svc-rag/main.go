@@ -113,15 +113,48 @@ func identityAllowOpenAPI(c *gin.Context, requiredScope string) (*pfauth.Claims,
 	return nil, err
 }
 
+// canOverrideTenant restricts cross-tenant ?tenantId= overrides strictly to Platform Superadmin
+// (role=="admin" && tenantId==0) or non-OBO internal service tokens.
+func canOverrideTenant(claims *pfauth.Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.IsSuperAdmin() {
+		return true
+	}
+	return claims.TokenType == "service" && claims.CallerSvc == ""
+}
+
+func resolveTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
+	tid := 0
+	if claims != nil && claims.TenantId > 0 {
+		tid = claims.TenantId
+	}
+	raw := strings.TrimSpace(c.Query("tenantId"))
+	if raw == "" {
+		return tid, true
+	}
+	qTid, err := strconv.Atoi(raw)
+	if err != nil || qTid < 0 {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+		return 0, false
+	}
+	if !canOverrideTenant(claims) && qTid != tid {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-tenant override requires platform superadmin"})
+		return 0, false
+	}
+	return qTid, true
+}
+
 func requireUserContext(c *gin.Context) (*pfauth.Claims, context.Context, bool) {
 	claims, err := identity(c)
 	if err != nil || claims == nil {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return nil, nil, false
 	}
-	tid := claims.TenantId
-	if tid < 0 {
-		tid = 0
+	tid, ok := resolveTenantID(c, claims)
+	if !ok {
+		return nil, nil, false
 	}
 	return claims, pform.WithTenantID(c.Request.Context(), tid), true
 }
@@ -205,12 +238,16 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": authErr.Error()})
 			return
 		}
+		tid, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"service":  "svc-rag",
 			"userId":   claims.UserId,
 			"username": claims.Username,
 			"role":     claims.Role,
-			"tenantId": claims.TenantId,
+			"tenantId": tid,
 			"svc":      claims.Svc,
 		})
 	})
@@ -372,8 +409,13 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		}
 
 		vecs, usedMode := EmbedTexts(ctx, col.EmbedMode, pieces)
+		sourceURL := strings.TrimSpace(req.SourceURL)
+		rawChars := utf8.RuneCountInString(content)
 
-		var createdDoc RagDocument
+		var (
+			createdDoc RagDocument
+			upserted   bool
+		)
 		err = pform.Transaction(ctx, db, func(tx *gorm.DB) error {
 			txCols := colRepo.WithTx(tx)
 			txDocs := docRepo.WithTx(tx)
@@ -382,16 +424,64 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			if _, ferr := txCols.Find(ctx, colID); ferr != nil {
 				return ferr
 			}
+			tid, _ := pform.TenantIDFromContext(ctx)
 
-			doc := RagDocument{
-				CollectionID: colID,
-				Title:        title,
-				SourceURL:    strings.TrimSpace(req.SourceURL),
-				RawChars:     utf8.RuneCountInString(content),
-				ChunkCount:   len(pieces),
+			var existingDocs []RagDocument
+			if sourceURL != "" {
+				if qErr := tx.WithContext(ctx).
+					Where("tenant_id = ? AND collection_id = ? AND source_url = ?", tid, colID, sourceURL).
+					Order("id ASC").
+					Find(&existingDocs).Error; qErr != nil {
+					return qErr
+				}
 			}
-			if cerr := txDocs.Create(ctx, &doc); cerr != nil {
-				return cerr
+
+			var doc RagDocument
+			if len(existingDocs) > 0 {
+				upserted = true
+				oldIDs := make([]int64, 0, len(existingDocs))
+				for _, d := range existingDocs {
+					oldIDs = append(oldIDs, d.ID)
+				}
+				if dErr := tx.WithContext(ctx).
+					Where("tenant_id = ? AND collection_id = ? AND document_id IN ?", tid, colID, oldIDs).
+					Delete(&RagChunk{}).Error; dErr != nil {
+					return dErr
+				}
+				if len(existingDocs) > 1 {
+					if dErr := tx.WithContext(ctx).
+						Where("tenant_id = ? AND collection_id = ? AND id IN ?", tid, colID, oldIDs[1:]).
+						Delete(&RagDocument{}).Error; dErr != nil {
+						return dErr
+					}
+				}
+				primary := existingDocs[0]
+				if uErr := tx.WithContext(ctx).Model(&RagDocument{}).
+					Where("tenant_id = ? AND id = ?", tid, primary.ID).
+					Updates(map[string]any{
+						"title":       title,
+						"source_url":  sourceURL,
+						"raw_chars":   rawChars,
+						"chunk_count": len(pieces),
+					}).Error; uErr != nil {
+					return uErr
+				}
+				primary.Title = title
+				primary.SourceURL = sourceURL
+				primary.RawChars = rawChars
+				primary.ChunkCount = len(pieces)
+				doc = primary
+			} else {
+				doc = RagDocument{
+					CollectionID: colID,
+					Title:        title,
+					SourceURL:    sourceURL,
+					RawChars:     rawChars,
+					ChunkCount:   len(pieces),
+				}
+				if cerr := txDocs.Create(ctx, &doc); cerr != nil {
+					return cerr
+				}
 			}
 
 			for i, piece := range pieces {
@@ -411,12 +501,22 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				}
 			}
 
-			tid, _ := pform.TenantIDFromContext(ctx)
-			if uerr := tx.Model(&RagCollection{}).
+			var exactDocs, exactChunks int64
+			if cErr := tx.WithContext(ctx).Model(&RagDocument{}).
+				Where("tenant_id = ? AND collection_id = ?", tid, colID).
+				Count(&exactDocs).Error; cErr != nil {
+				return cErr
+			}
+			if cErr := tx.WithContext(ctx).Model(&RagChunk{}).
+				Where("tenant_id = ? AND collection_id = ?", tid, colID).
+				Count(&exactChunks).Error; cErr != nil {
+				return cErr
+			}
+			if uerr := tx.WithContext(ctx).Model(&RagCollection{}).
 				Where("tenant_id = ? AND id = ?", tid, colID).
 				Updates(map[string]any{
-					"doc_count":   gorm.Expr("doc_count + ?", 1),
-					"chunk_count": gorm.Expr("chunk_count + ?", len(pieces)),
+					"doc_count":   int(exactDocs),
+					"chunk_count": int(exactChunks),
 				}).Error; uerr != nil {
 				return uerr
 			}
@@ -433,10 +533,15 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			return
 		}
 
-		c.JSON(http.StatusCreated, gin.H{
+		status := http.StatusCreated
+		if upserted {
+			status = http.StatusOK
+		}
+		c.JSON(status, gin.H{
 			"document":      createdDoc,
 			"chunkCount":    len(pieces),
 			"embedModeUsed": usedMode,
+			"upserted":      upserted,
 		})
 	})
 
@@ -497,9 +602,9 @@ func newRouter(db *gorm.DB) *gin.Engine {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
 		}
-		tid := claims.TenantId
-		if tid < 0 {
-			tid = 0
+		tid, ok := resolveTenantID(c, claims)
+		if !ok {
+			return
 		}
 		ctx := pform.WithTenantID(c.Request.Context(), tid)
 
@@ -562,17 +667,21 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
+		var resolvedTid int
+		if authErr == nil && claims != nil {
+			var ok bool
+			resolvedTid, ok = resolveTenantID(c, claims)
+			if !ok {
+				return
+			}
+		}
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"defaultEmbedMode": NormalizeEmbedMode(""),
 			"collections": pfinertia.LazyOnVisit(func(vc *gin.Context) (any, error) {
 				if authErr != nil || claims == nil {
 					return []RagCollection{}, nil
 				}
-				tid := claims.TenantId
-				if tid < 0 {
-					tid = 0
-				}
-				ctx := pform.WithTenantID(vc.Request.Context(), tid)
+				ctx := pform.WithTenantID(vc.Request.Context(), resolvedTid)
 				return colRepo.All(ctx, func(q *gorm.DB) *gorm.DB {
 					return q.Order("id DESC")
 				})

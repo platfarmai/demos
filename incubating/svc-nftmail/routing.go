@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/platfarmai/sdk/go/pfclient"
 	"github.com/platfarmai/sdk/go/pform"
@@ -14,6 +15,148 @@ import (
 )
 
 var slugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+var verifiedIdentitySources = []string{"signature", "pf_auth_sso"}
+
+type ssoBoundWallet struct {
+	Canonical   string
+	Display     string
+	ChainFamily string
+}
+
+func isSocialOnlyProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "google", "discord", "github", "wechat", "feishu", "lark", "oidc", "oauth2", "password", "email":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseExternalWalletIdentity(ext pfclient.ExternalIdentity) (ssoBoundWallet, bool) {
+	if isSocialOnlyProvider(ext.Provider) {
+		return ssoBoundWallet{}, false
+	}
+	rawID := strings.TrimSpace(ext.ExternalID)
+	if rawID == "" {
+		return ssoBoundWallet{}, false
+	}
+	// Unwrap optional CAIP-10 format: eip155:<chainId>:0x... or solana:<cluster>:<base58>
+	if strings.Contains(rawID, ":") {
+		parts := strings.Split(rawID, ":")
+		rawID = strings.TrimSpace(parts[len(parts)-1])
+	}
+	provLower := strings.ToLower(strings.TrimSpace(ext.Provider))
+	familyHint := ""
+	if strings.Contains(provLower, "sol") || strings.Contains(provLower, "siws") {
+		familyHint = "solana"
+	} else if strings.Contains(provLower, "evm") || strings.Contains(provLower, "eth") || strings.Contains(provLower, "siwe") {
+		familyHint = "evm"
+	}
+	canonical, display, cf, err := normalizeWalletAddress(rawID, familyHint)
+	if err != nil || canonical == "" {
+		return ssoBoundWallet{}, false
+	}
+	return ssoBoundWallet{
+		Canonical:   canonical,
+		Display:     display,
+		ChainFamily: cf,
+	}, true
+}
+
+func fetchSSOUserWallets(ctx context.Context, pfc *pfclient.Client, callerUserID int) []ssoBoundWallet {
+	if pfc == nil || callerUserID <= 0 {
+		return nil
+	}
+	uCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	extList, err := pfc.UserIdentities(uCtx)
+	if err != nil || len(extList) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(extList))
+	out := make([]ssoBoundWallet, 0, len(extList))
+	for _, ext := range extList {
+		if ext.UserID > 0 && ext.UserID != callerUserID {
+			continue
+		}
+		w, ok := parseExternalWalletIdentity(ext)
+		if !ok {
+			continue
+		}
+		key := normalizeOwnerString(w.Canonical)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, w)
+	}
+	return out
+}
+
+func listVerifiedUserIdentities(ctx context.Context, r *repos, pfc *pfclient.Client, tenantID int, userID int) ([]WalletIdentity, error) {
+	items, err := r.identities.All(ctx, func(q *gorm.DB) *gorm.DB {
+		return q.Where("user_id = ? AND verified_via IN ?", userID, verifiedIdentitySources).Order("id ASC")
+	})
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		seen[normalizeOwnerString(it.WalletAddress)] = true
+	}
+	for _, sso := range fetchSSOUserWallets(ctx, pfc, userID) {
+		key := normalizeOwnerString(sso.Canonical)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		items = append(items, WalletIdentity{
+			TenantID:       tenantID,
+			UserID:         userID,
+			WalletAddress:  sso.Canonical,
+			DisplayAddress: sso.Display,
+			ChainFamily:    sso.ChainFamily,
+			VerifiedVia:    "pf_auth_sso",
+		})
+	}
+	return items, nil
+}
+
+func verifiedWalletSetForUser(ctx context.Context, r *repos, pfc *pfclient.Client, userID int) (map[string]WalletIdentity, error) {
+	q, err := r.identities.Query(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var bound []WalletIdentity
+	if err := q.Where("user_id = ? AND verified_via IN ?", userID, verifiedIdentitySources).Find(&bound).Error; err != nil {
+		return nil, err
+	}
+	walletMap := make(map[string]WalletIdentity, len(bound)+2)
+	for _, id := range bound {
+		k := normalizeOwnerString(id.WalletAddress)
+		if k != "" {
+			walletMap[k] = id
+		}
+	}
+	tid, _ := pform.TenantIDFromContext(ctx)
+	for _, sso := range fetchSSOUserWallets(ctx, pfc, userID) {
+		k := normalizeOwnerString(sso.Canonical)
+		if k != "" {
+			if _, exists := walletMap[k]; !exists {
+				walletMap[k] = WalletIdentity{
+					TenantID:       tid,
+					UserID:         userID,
+					WalletAddress:  sso.Canonical,
+					DisplayAddress: sso.Display,
+					ChainFamily:    sso.ChainFamily,
+					VerifiedVia:    "pf_auth_sso",
+				}
+			}
+		}
+	}
+	return walletMap, nil
+}
 
 // ResolvedHandle represents a parsed and resolved recipient mailbox target.
 type ResolvedHandle struct {
@@ -171,7 +314,7 @@ func ResolveRecipientHandle(ctx context.Context, r *repos, pfc *pfclient.Client,
 			}
 		}
 		if resolvedAddr == "" {
-			if ident, iErr := r.identities.FirstWhere(ctx, "LOWER(ens_name) = ?", nameLower); iErr == nil && ident != nil {
+			if ident, iErr := r.identities.FirstWhere(ctx, "LOWER(ens_name) = ? AND verified_via IN ?", nameLower, verifiedIdentitySources); iErr == nil && ident != nil {
 				resolvedAddr = ident.WalletAddress
 			}
 		}
@@ -267,18 +410,12 @@ func VerifyLiveNFTOwnership(ctx context.Context, r *repos, pfc *pfclient.Client,
 		return "", false, errors.New("NFT has no live on-chain owner")
 	}
 
-	q, err := r.identities.Query(ctx)
+	walletMap, err := verifiedWalletSetForUser(ctx, r, pfc, callerUserID)
 	if err != nil {
 		return liveOwner, false, err
 	}
-	var bound []WalletIdentity
-	if err := q.Where("user_id = ?", callerUserID).Find(&bound).Error; err != nil {
-		return liveOwner, false, err
-	}
-	for _, id := range bound {
-		if normalizeOwnerString(id.WalletAddress) == liveOwner {
-			return liveOwner, true, nil
-		}
+	if _, ok := walletMap[liveOwner]; ok {
+		return liveOwner, true, nil
 	}
 	return liveOwner, false, nil
 }

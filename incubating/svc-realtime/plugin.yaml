@@ -57,6 +57,7 @@ mcp_tools:
   - name: realtime.presence
     desc: 查询指定租户或房间主题（如 room:lobby）当前的在线用户数、连接数与多协议分布快照
     route: GET /api/realtime/presence
+    scope: publish
     input_schema:
       type: object
       properties:
@@ -81,6 +82,11 @@ runtime:
     - REALTIME_TLS_CERT
     - REALTIME_TLS_KEY
     - REALTIME_PROTOCOL_SECRET
+    - REALTIME_ALLOWED_ORIGINS
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
 
 data:
   database: pf_svc_realtime

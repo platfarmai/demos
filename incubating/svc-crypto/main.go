@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -112,15 +113,41 @@ func requireAdmin(c *gin.Context) (*pfauth.Claims, bool) {
 	return claims, true
 }
 
-func listChannelsDecorated(db *gorm.DB) ([]CryptoChannelRow, error) {
+func listChannelsDecorated(db *gorm.DB, tenantID int) ([]CryptoChannelRow, error) {
 	var rows []CryptoChannelRow
-	if err := db.Order("id ASC").Find(&rows).Error; err != nil {
+	if err := db.Where("tenant_id = ?", tenantID).Order("id ASC").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
 		rows[i].HasPSK = strings.TrimSpace(rows[i].PSKSecretEnc) != ""
 	}
 	return rows, nil
+}
+
+func resolveCryptoTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
+	if claims == nil {
+		return 0, false
+	}
+	if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
+		v, err := strconv.Atoi(q)
+		if err != nil || v < 0 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+			return 0, false
+		}
+		if v == 0 && !claims.IsSuperAdmin() {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "superadmin required for cluster-wide default tenant"})
+			return 0, false
+		}
+		if v != claims.TenantId && !claims.IsSuperAdmin() {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-tenant crypto management forbidden"})
+			return 0, false
+		}
+		return v, true
+	}
+	if claims.IsSuperAdmin() {
+		return 0, true
+	}
+	return claims.TenantId, true
 }
 
 func newRouter(db *gorm.DB) *gin.Engine {
@@ -176,14 +203,25 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 	// 1. 公开握手接口：下发当前活跃 ECDH P-256 公钥与服务端时间（供客户端防时钟漂移校准）
 	r.GET(mount+"/public/handshake", func(c *gin.Context) {
+		tid := 0
+		if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
+			if v, err := strconv.Atoi(q); err == nil && v > 0 {
+				tid = v
+			}
+		}
 		var keyRow CryptoKeyRow
-		if err := db.Where("status = ?", "active").Order("created_at DESC").First(&keyRow).Error; err != nil {
+		err := db.Where("tenant_id = ? AND status = ?", tid, "active").Order("created_at DESC").First(&keyRow).Error
+		if err != nil && tid > 0 {
+			err = db.Where("tenant_id = ? AND status = ?", 0, "active").Order("created_at DESC").First(&keyRow).Error
+		}
+		if err != nil {
 			c.JSON(500, gin.H{"error": "no active key available"})
 			return
 		}
 		c.JSON(200, gin.H{
 			"v":          1,
 			"kid":        keyRow.KID,
+			"tenantId":   keyRow.TenantID,
 			"curve":      keyRow.Curve,
 			"alg":        "ECDH-ES+A256GCM",
 			"pubKey":     keyRow.PubKeyB64,
@@ -282,20 +320,24 @@ func newRouter(db *gorm.DB) *gin.Engine {
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
 		isAdmin := authErr == nil && claims != nil && claims.Role == "admin"
+		tid := 0
+		if claims != nil && !claims.IsSuperAdmin() {
+			tid = claims.TenantId
+		}
 		inertia.Render(c, "Console/Index", pfinertia.Props{
 			"keys": pfinertia.LazyOnVisit(func(_ *gin.Context) (any, error) {
 				if !isAdmin {
 					return []CryptoKeyRow{}, nil
 				}
 				var rows []CryptoKeyRow
-				err := db.Order("created_at DESC").Find(&rows).Error
+				err := db.Where("tenant_id = ?", tid).Order("created_at DESC").Find(&rows).Error
 				return rows, err
 			}),
 			"channels": pfinertia.LazyOnVisit(func(_ *gin.Context) (any, error) {
 				if !isAdmin {
 					return []CryptoChannelRow{}, nil
 				}
-				return listChannelsDecorated(db)
+				return listChannelsDecorated(db, tid)
 			}),
 		})
 	})
@@ -304,10 +346,26 @@ func newRouter(db *gorm.DB) *gin.Engine {
 	adminAPI := r.Group(mount + "/admin")
 	{
 		adminAPI.POST("/keys/rotate", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
-			row, rerr := rotateECDHKey(db)
+			// Restrict cluster-wide default key rotation to platform superadmin unless tenant explicitly scopes ?scope=tenant or ?tenantId=<own>
+			scope := strings.ToLower(strings.TrimSpace(c.Query("scope")))
+			tidQuery := strings.TrimSpace(c.Query("tenantId"))
+			if !claims.IsSuperAdmin() && scope != "tenant" && tidQuery == "" {
+				c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required for cluster-wide default key rotation"})
+				return
+			}
+			tid, okT := resolveCryptoTenantID(c, claims)
+			if !okT {
+				return
+			}
+			if tid == 0 && !claims.IsSuperAdmin() {
+				c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required for cluster-wide default key rotation"})
+				return
+			}
+			row, rerr := rotateECDHKey(db, tid)
 			if rerr != nil {
 				c.JSON(500, gin.H{"error": rerr.Error()})
 				return
@@ -316,17 +374,31 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		})
 
 		adminAPI.POST("/keys/:kid/revoke", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
 			kid := strings.TrimSpace(c.Param("kid"))
+			var targetKey CryptoKeyRow
+			if err := db.Where("kid = ?", kid).First(&targetKey).Error; err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "key not found"})
+				return
+			}
+			if targetKey.TenantID == 0 && !claims.IsSuperAdmin() {
+				c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required to revoke cluster-wide key"})
+				return
+			}
+			if !claims.IsSuperAdmin() && targetKey.TenantID != claims.TenantId {
+				c.JSON(http.StatusForbidden, gin.H{"error": "cannot revoke another tenant's key"})
+				return
+			}
 			var activeCount int64
-			_ = db.Model(&CryptoKeyRow{}).Where("status = ? AND kid <> ?", "active", kid).Count(&activeCount).Error
+			_ = db.Model(&CryptoKeyRow{}).Where("tenant_id = ? AND status = ? AND kid <> ?", targetKey.TenantID, "active", kid).Count(&activeCount).Error
 			if activeCount == 0 {
 				c.JSON(400, gin.H{"error": "不能吊销唯一活跃主密钥，请先执行轮换生成新密钥"})
 				return
 			}
-			if err := db.Model(&CryptoKeyRow{}).Where("kid = ?", kid).Update("status", "revoked").Error; err != nil {
+			if err := db.Model(&CryptoKeyRow{}).Where("tenant_id = ? AND kid = ?", targetKey.TenantID, kid).Update("status", "revoked").Error; err != nil {
 				c.JSON(500, gin.H{"error": err.Error()})
 				return
 			}
@@ -334,13 +406,25 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		})
 
 		adminAPI.PUT("/channels/:id", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
 			id := strings.ToLower(strings.TrimSpace(c.Param("id")))
 			if !slugRe.MatchString(id) {
 				c.JSON(400, gin.H{"error": "invalid channel id (2-48 chars a-z0-9_-)"})
 				return
+			}
+			if id == "default" && !claims.IsSuperAdmin() {
+				c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required to mutate default cluster channel"})
+				return
+			}
+			tid, okT := resolveCryptoTenantID(c, claims)
+			if !okT {
+				return
+			}
+			if id == "default" {
+				tid = 0
 			}
 			var in struct {
 				Name            string `json:"name"`
@@ -370,6 +454,10 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 			var existing CryptoChannelRow
 			exists := db.Where("id = ?", id).First(&existing).Error == nil
+			if exists && existing.TenantID != tid && !claims.IsSuperAdmin() {
+				c.JSON(http.StatusForbidden, gin.H{"error": "channel belongs to another tenant"})
+				return
+			}
 
 			generatedPSK := ""
 			encPSK := existing.PSKSecretEnc
@@ -401,6 +489,7 @@ func newRouter(db *gorm.DB) *gin.Engine {
 
 			row := CryptoChannelRow{
 				ID:              id,
+				TenantID:        tid,
 				Name:            name,
 				Mode:            mode,
 				PSKSecretEnc:    encPSK,
@@ -424,17 +513,35 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		})
 
 		adminAPI.POST("/channels/:id/rotate-psk", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
 			id := strings.ToLower(strings.TrimSpace(c.Param("id")))
+			if id == "default" && !claims.IsSuperAdmin() {
+				c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required to rotate default channel PSK"})
+				return
+			}
+			tid, okT := resolveCryptoTenantID(c, claims)
+			if !okT {
+				return
+			}
+			var ch CryptoChannelRow
+			q := db.Where("id = ?", id)
+			if !claims.IsSuperAdmin() {
+				q = q.Where("tenant_id = ?", tid)
+			}
+			if err := q.First(&ch).Error; err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+				return
+			}
 			newPSK := randomHexBytes(32)
 			encPSK, err := encryptAtRest(db, []byte(newPSK))
 			if err != nil {
 				c.JSON(500, gin.H{"error": err.Error()})
 				return
 			}
-			if err := db.Model(&CryptoChannelRow{}).Where("id = ?", id).
+			if err := db.Model(&CryptoChannelRow{}).Where("id = ? AND tenant_id = ?", ch.ID, ch.TenantID).
 				Updates(map[string]any{"psk_secret_enc": encPSK, "updated_at": time.Now()}).Error; err != nil {
 				c.JSON(500, gin.H{"error": err.Error()})
 				return
@@ -443,7 +550,8 @@ func newRouter(db *gorm.DB) *gin.Engine {
 		})
 
 		adminAPI.DELETE("/channels/:id", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
 			id := strings.ToLower(strings.TrimSpace(c.Param("id")))
@@ -451,8 +559,21 @@ func newRouter(db *gorm.DB) *gin.Engine {
 				c.JSON(400, gin.H{"error": "默认通道不可删除"})
 				return
 			}
-			if err := db.Where("id = ?", id).Delete(&CryptoChannelRow{}).Error; err != nil {
-				c.JSON(500, gin.H{"error": err.Error()})
+			tid, okT := resolveCryptoTenantID(c, claims)
+			if !okT {
+				return
+			}
+			q := db.Where("id = ?", id)
+			if !claims.IsSuperAdmin() {
+				q = q.Where("tenant_id = ?", tid)
+			}
+			res := q.Delete(&CryptoChannelRow{})
+			if res.Error != nil {
+				c.JSON(500, gin.H{"error": res.Error.Error()})
+				return
+			}
+			if res.RowsAffected == 0 {
+				c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
 				return
 			}
 			c.JSON(200, gin.H{"ok": true})

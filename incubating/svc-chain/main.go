@@ -481,10 +481,12 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, gw *ChainGateway, idx *ChainIn
 			c.JSON(http.StatusNotFound, gin.H{"error": "endpoint not found"})
 			return
 		}
+		if ep.TenantID == 0 && !claims.IsSuperAdmin() {
+			c.JSON(http.StatusForbidden, gin.H{"error": "superadmin required to mutate platform-default RPC endpoints"})
+			return
+		}
 		updates := map[string]any{"updated_at": time.Now().UTC()}
-		if in.Enabled != nil && ep.TenantID == tid {
-			updates["enabled"] = *in.Enabled
-		} else if in.Enabled != nil && claims.Role == "admin" {
+		if in.Enabled != nil {
 			updates["enabled"] = *in.Enabled
 		}
 		if in.Priority != nil && *in.Priority > 0 {

@@ -1,0 +1,99 @@
+# svc-domains — 多租户自定义域名、Cloudflare for SaaS TLS 自动化与白标站点主题/SEO 路由解析中心
+# 适用于任意 SaaS、文档门户、电商独立站、AI 应用等白标/自定义域名场景。
+manifest: v1
+id: svc-domains
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/domains
+  strip_path: false
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-config:read
+    - svc-audit:write
+
+limits:
+  rate_per_minute: 600
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理当前租户白标站点、自定义域名绑定与 Cloudflare for SaaS TLS 证书生命周期 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: domains.read, desc: 解析域名宿主配置与查询站点及自定义域名状态 }
+    - { name: domains.write, desc: 创建/更新白标站点、绑定自定义域名与刷新 TLS 证书状态 }
+
+open_api:
+  - { route: "GET /api/domains/resolve", scope: domains.read }
+  - { route: "GET /api/domains/sites", scope: domains.read }
+  - { route: "POST /api/domains/sites/*/domains", scope: domains.write }
+
+mcp_tools:
+  - name: domains.resolve_host
+    desc: 根据访问域名 (host) 解析对应的白标站点主题、WCAG 对比前景色、主域名、TLS 状态及 SEO/Meta 元数据
+    route: GET /api/domains/resolve
+    scope: domains.read
+    input_schema:
+      type: object
+      required: [host]
+      properties:
+        host: { type: string, description: "待解析的域名（自动忽略端口与尾部点号并转小写）" }
+  - name: domains.list_sites
+    desc: 列出当前租户下的所有白标站点及其绑定域名概况
+    route: GET /api/domains/sites
+    scope: domains.read
+  - name: domains.bind_domain
+    desc: 为指定白标站点绑定自定义域名，并在配置 Cloudflare for SaaS 时自动签发 TLS 证书与生成 DNS 校验记录
+    route: POST /api/domains/sites/:siteKey/domains
+    scope: domains.write
+    approval_required: false
+    input_schema:
+      type: object
+      required: [siteKey, host]
+      properties:
+        siteKey: { type: string, description: "站点唯一标识 (siteKey)" }
+        host: { type: string, description: "要绑定的自定义域名，如 docs.example.com" }
+        isPrimary: { type: boolean, description: "是否设为该站点主域名" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "域名与站点"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - DOMAINS_DATABASE_URL
+    - DATABASE_URL
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+    - CF_API_TOKEN
+    - CF_ZONE_ID
+    - CF_CNAME_TARGET
+    - CF_SSL_METHOD
+    - CF_API_BASE_URL
+    - DOMAINS_CF_POLL_INTERVAL
+
+data:
+  database: pf_svc_domains
+
+test:
+  command: /contract-test

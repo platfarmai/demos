@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/platfarmai/sdk/go/pfclient"
@@ -17,8 +18,29 @@ type DeliveryDecision struct {
 	Folder         string
 	PostageCredits int64
 	PostageStatus  string
+	PostageHoldID  string
 	GatePassed     bool
 	PolicyApplied  *MailPolicy
+}
+
+func isBillingHoldsFallback(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, pfclient.ErrCapabilityUnavailable) {
+		return true
+	}
+	var apiErr *pfclient.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusNotImplemented {
+			return true
+		}
+		lower := strings.ToLower(apiErr.Message + " " + apiErr.RawBody)
+		if strings.Contains(lower, "holds_disabled") {
+			return true
+		}
+	}
+	return false
 }
 
 // PolicyBlockError maps anti-spam / postage failures cleanly to HTTP status codes (402 or 403).
@@ -144,6 +166,48 @@ func EvaluateDeliveryPolicy(
 		if pfc == nil {
 			return nil, errors.New("svc-billing client unavailable for postage escrow")
 		}
+		recipientTenantID, _ := pform.TenantIDFromContext(ctx)
+		targetTenant := 0
+		if recipientTenantID > 0 && recipientTenantID != senderTenantID {
+			targetTenant = recipientTenantID
+		}
+		holdRes, hErr := pfc.BillingCreateHold(ctx, pfclient.BillingCreateHoldRequest{
+			TenantID:       senderTenantID,
+			Amount:         pol.StrangerPostageCredits,
+			IdempotencyKey: "nftmail-postage-" + messageUID,
+			OnExpire:       "release",
+			TargetTenantID: targetTenant,
+			Reason:         fmt.Sprintf("NFTMail postage stake to %s (%s)", target.CanonicalHandle, messageUID),
+		})
+		if hErr == nil && holdRes != nil {
+			holdID := strings.TrimSpace(holdRes.Hold.HoldNo)
+			if holdID == "" && holdRes.Hold.ID > 0 {
+				holdID = strconv.FormatInt(holdRes.Hold.ID, 10)
+			}
+			decision.Folder = "staked"
+			decision.PostageCredits = pol.StrangerPostageCredits
+			decision.PostageStatus = "escrowed"
+			decision.PostageHoldID = holdID
+			return decision, nil
+		}
+		if pfclient.IsInsufficientCredits(hErr) {
+			return nil, &PolicyBlockError{
+				HTTPStatus:      http.StatusPaymentRequired,
+				Code:            "postage_required",
+				Message:         fmt.Sprintf("insufficient credits to stake %d postage for %s", pol.StrangerPostageCredits, target.CanonicalHandle),
+				RequiredCredits: pol.StrangerPostageCredits,
+			}
+		}
+		if !isBillingHoldsFallback(hErr) {
+			return nil, &PolicyBlockError{
+				HTTPStatus:      http.StatusBadGateway,
+				Code:            "billing_unavailable",
+				Message:         fmt.Sprintf("failed to create postage hold via svc-billing: %v", hErr),
+				RequiredCredits: pol.StrangerPostageCredits,
+			}
+		}
+
+		// Clean fallback to BillingCharge when svc-billing holds are disabled (404/400)
 		_, cErr := pfc.BillingCharge(ctx, pfclient.LedgerMutationRequest{
 			TenantID:       senderTenantID,
 			Amount:         pol.StrangerPostageCredits,
@@ -201,40 +265,46 @@ func VerifyMessageRecipientAccess(ctx context.Context, r *repos, pfc *pfclient.C
 		return owner, true, ""
 	}
 
-	// Wallet mailbox check
-	q, err := r.identities.Query(ctx)
+	// Wallet mailbox check (requires verified signature or pf_auth_sso identity)
+	walletMap, err := verifiedWalletSetForUser(ctx, r, pfc, callerUserID)
 	if err != nil {
 		return "", false, err.Error()
 	}
-	var count int64
-	if err := q.Where("user_id = ? AND wallet_address = ?", callerUserID, normalizeOwnerString(msg.RecipientHandle)).Count(&count).Error; err != nil {
-		return "", false, err.Error()
-	}
-	if count > 0 {
-		return normalizeOwnerString(msg.RecipientHandle), true, ""
+	normRecipient := normalizeOwnerString(msg.RecipientHandle)
+	if _, ok := walletMap[normRecipient]; ok {
+		return normRecipient, true, ""
 	}
 	return "", false, "wallet address is not bound to current user"
 }
 
-// AcceptAndRefundMessage moves a message to inbox and refunds any escrowed postage back to the sender's tenant.
+// AcceptAndRefundMessage moves a message to inbox and releases/refunds any escrowed postage back to the sender's tenant.
 func AcceptAndRefundMessage(ctx context.Context, r *repos, pfc *pfclient.Client, msg *MailMessage) error {
 	newStatus := msg.PostageStatus
 	if msg.PostageStatus == "escrowed" && msg.PostageCredits > 0 {
 		if pfc == nil {
 			return errors.New("svc-billing client unavailable for postage refund")
 		}
-		refundTenant := msg.SenderTenantID
-		if refundTenant <= 0 {
-			refundTenant = msg.TenantID
-		}
-		_, err := pfc.BillingTopup(ctx, pfclient.LedgerMutationRequest{
-			TenantID:       refundTenant,
-			Amount:         msg.PostageCredits,
-			Subject:        fmt.Sprintf("NFTMail accepted postage refund (%s)", msg.MessageUID),
-			IdempotencyKey: "nftmail-refund-" + msg.MessageUID,
-		})
-		if err != nil {
-			return fmt.Errorf("refund escrowed postage via svc-billing: %w", err)
+		if holdID := strings.TrimSpace(msg.PostageHoldID); holdID != "" {
+			_, err := pfc.BillingReleaseHold(ctx, holdID, pfclient.BillingReleaseHoldRequest{
+				Reason: fmt.Sprintf("NFTMail accepted postage release (%s)", msg.MessageUID),
+			})
+			if err != nil {
+				return fmt.Errorf("release escrowed postage hold via svc-billing: %w", err)
+			}
+		} else {
+			refundTenant := msg.SenderTenantID
+			if refundTenant <= 0 {
+				refundTenant = msg.TenantID
+			}
+			_, err := pfc.BillingTopup(ctx, pfclient.LedgerMutationRequest{
+				TenantID:       refundTenant,
+				Amount:         msg.PostageCredits,
+				Subject:        fmt.Sprintf("NFTMail accepted postage refund (%s)", msg.MessageUID),
+				IdempotencyKey: "nftmail-refund-" + msg.MessageUID,
+			})
+			if err != nil {
+				return fmt.Errorf("refund escrowed postage via svc-billing: %w", err)
+			}
 		}
 		newStatus = "refunded"
 	}
@@ -249,10 +319,26 @@ func AcceptAndRefundMessage(ctx context.Context, r *repos, pfc *pfclient.Client,
 	return nil
 }
 
-// SlashSpamMessage marks a message as spam and forfeits (slashes) any escrowed stranger postage.
-func SlashSpamMessage(ctx context.Context, r *repos, msg *MailMessage) error {
+// SlashSpamMessage marks a message as spam and captures/forfeits any escrowed stranger postage.
+func SlashSpamMessage(ctx context.Context, r *repos, pfc *pfclient.Client, msg *MailMessage) error {
 	newStatus := msg.PostageStatus
 	if msg.PostageStatus == "escrowed" && msg.PostageCredits > 0 {
+		if holdID := strings.TrimSpace(msg.PostageHoldID); holdID != "" {
+			if pfc == nil {
+				return errors.New("svc-billing client unavailable for postage capture")
+			}
+			captureTarget := 0
+			if msg.TenantID > 0 && msg.TenantID != msg.SenderTenantID {
+				captureTarget = msg.TenantID
+			}
+			_, err := pfc.BillingCaptureHold(ctx, holdID, pfclient.BillingCaptureHoldRequest{
+				TargetTenantID: captureTarget,
+				Reason:         fmt.Sprintf("NFTMail spam postage slashed (%s)", msg.MessageUID),
+			})
+			if err != nil {
+				return fmt.Errorf("capture slashed postage hold via svc-billing: %w", err)
+			}
+		}
 		newStatus = "slashed"
 	}
 	if err := r.messages.Updates(ctx, msg.ID, map[string]any{

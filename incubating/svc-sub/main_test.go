@@ -63,6 +63,22 @@ func mintAccessJWT(t *testing.T, priv *rsa.PrivateKey, userID int, username, rol
 	return signed
 }
 
+func mintServiceJWT(t *testing.T, priv *rsa.PrivateKey, svc string) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss":       "pf-auth",
+		"aud":       "platfarm",
+		"tokenType": "service",
+		"svc":       svc,
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	signed, err := tok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
 type mockPlatformState struct {
 	mu             sync.Mutex
 	serviceTokHits int
@@ -167,9 +183,11 @@ func TestSubscriptionPlansCheckoutIdempotencyAndRedeemEngine(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	priv := setupTestRSA(t)
 
-	adminJWT := mintAccessJWT(t, priv, 1, "admin", "admin", 1)
+	adminJWT := mintAccessJWT(t, priv, 1, "admin", "admin", 0)
+	tenant10AdminJWT := mintAccessJWT(t, priv, 100, "t10admin", "admin", 10)
 	tenant10JWT := mintAccessJWT(t, priv, 101, "alice", "member", 10)
 	tenant20JWT := mintAccessJWT(t, priv, 202, "bob", "member", 20)
+	paySvcJWT := mintServiceJWT(t, priv, "svc-pay")
 
 	mockSrv, mockState := newMockPlatformServer(t)
 	defer mockSrv.Close()
@@ -291,10 +309,19 @@ func TestSubscriptionPlansCheckoutIdempotencyAndRedeemEngine(t *testing.T) {
 		t.Fatalf("expected duplicate=true & creditsGranted=0 on second fulfill, got %+v", fulRes2)
 	}
 
-	// Also replay via /api/sub/webhook/pay -> still idempotent!
+	// Fail-closed check: when SUB_WEBHOOK_SECRET is empty and no svc-pay token is sent -> MUST reject 401!
 	whBody, _ := json.Marshal(map[string]any{"bizOrderNo": coRes.OrderNo, "status": "paid"})
+	unauthWhW := httptest.NewRecorder()
+	r.ServeHTTP(unauthWhW, httptest.NewRequest(http.MethodPost, "/api/sub/webhook/pay", bytes.NewReader(whBody)))
+	if unauthWhW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected fail-closed 401 on unauthenticated webhook with empty secret, got %d %s", unauthWhW.Code, unauthWhW.Body.String())
+	}
+
+	// Also replay via /api/sub/webhook/pay with SUB_WEBHOOK_SECRET -> still idempotent!
+	t.Setenv("SUB_WEBHOOK_SECRET", "test-sec")
 	whReq := httptest.NewRequest(http.MethodPost, "/api/sub/webhook/pay", bytes.NewReader(whBody))
 	whReq.Header.Set("Content-Type", "application/json")
+	whReq.Header.Set("X-PF-Webhook-Secret", "test-sec")
 	whW := httptest.NewRecorder()
 	r.ServeHTTP(whW, whReq)
 	if whW.Code != http.StatusOK {
@@ -483,5 +510,100 @@ func TestSubscriptionPlansCheckoutIdempotencyAndRedeemEngine(t *testing.T) {
 	r.ServeHTTP(conW, conReq)
 	if conW.Code != http.StatusOK || !strings.Contains(conW.Body.String(), "/api/sub/console/assets/") {
 		t.Fatalf("expected Inertia console HTML with embedded Vite asset tag, got %d %s", conW.Code, conW.Body.String())
+	}
+
+	// ── (f) Tenant Admin Privilege Escalation Guard & svc-pay /v1 Bridge ──
+	escPlanW := httptest.NewRecorder()
+	escPlanReq := httptest.NewRequest(http.MethodPut, "/api/sub/admin/plans/pro", bytes.NewReader(entBody))
+	escPlanReq.Header.Set("Content-Type", "application/json")
+	escPlanReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	r.ServeHTTP(escPlanW, escPlanReq)
+	if escPlanW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant admin mutates global SubPlan, got %d", escPlanW.Code)
+	}
+
+	escFulW := httptest.NewRecorder()
+	escFulReq := httptest.NewRequest(http.MethodPost, "/api/sub/admin/orders/"+coRes.OrderNo+"/fulfill", nil)
+	escFulReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	r.ServeHTTP(escFulW, escFulReq)
+	if escFulW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant admin calls /admin/orders/:no/fulfill, got %d", escFulW.Code)
+	}
+
+	escCurW := httptest.NewRecorder()
+	escCurReq := httptest.NewRequest(http.MethodGet, "/api/sub/current?tenantId=1", nil)
+	escCurReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	r.ServeHTTP(escCurW, escCurReq)
+	var escCur CurrentEntitlementView
+	_ = json.Unmarshal(escCurW.Body.Bytes(), &escCur)
+	if escCur.TenantID != 10 {
+		t.Fatalf("expected tenant admin tenantId override ignored (stay 10), got %d", escCur.TenantID)
+	}
+
+	// Verify svc-pay /api/pay/v1/orders checkout + svc-pay service token webhook {state: "SUCCESS", mchOrderNo}
+	var gotPayNotifyURL, gotPayMchNo string
+	payV1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/pay/v1/orders":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotPayNotifyURL, _ = body["notifyUrl"].(string)
+			gotPayMchNo, _ = body["mchOrderNo"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"orderNo": "PO_V1_777",
+				"state":   "WAITING",
+				"payUrl":  "https://pay.example.com/checkout/PO_V1_777",
+			})
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/billing/topup" || r.URL.Path == "/api/audit/events" || r.URL.Path == "/api/realtime/publish"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer payV1Srv.Close()
+
+	rV1 := newRouter(db, pfclient.New(pfclient.Config{
+		GatewayURL:  payV1Srv.URL,
+		StaticToken: "svc-sub-tok",
+		HTTPClient:  payV1Srv.Client(),
+	}))
+	t20CoBody, _ := json.Marshal(map[string]any{"planCode": "pro", "channel": "stripe"})
+	t20CoReq := httptest.NewRequest(http.MethodPost, "/api/sub/checkout", bytes.NewReader(t20CoBody))
+	t20CoReq.Header.Set("Content-Type", "application/json")
+	t20CoReq.Header.Set("Authorization", "Bearer "+tenant20JWT)
+	t20CoW := httptest.NewRecorder()
+	rV1.ServeHTTP(t20CoW, t20CoReq)
+	if t20CoW.Code != http.StatusOK {
+		t.Fatalf("v1 checkout failed: %d %s", t20CoW.Code, t20CoW.Body.String())
+	}
+	var t20Co CheckoutResult
+	_ = json.Unmarshal(t20CoW.Body.Bytes(), &t20Co)
+	if gotPayNotifyURL != "/api/sub/webhook/pay" || gotPayMchNo != t20Co.OrderNo || t20Co.PayOrderNo != "PO_V1_777" {
+		t.Fatalf("unexpected v1 pay request/response: notify=%q mch=%q res=%+v", gotPayNotifyURL, gotPayMchNo, t20Co)
+	}
+
+	// Clear webhook secrets and send authenticated svc-pay service token with {state:"SUCCESS", orderNo:"PO_V1_777", mchOrderNo: t20Co.OrderNo}
+	t.Setenv("SUB_WEBHOOK_SECRET", "")
+	t.Setenv("PAY_WEBHOOK_SECRET", "")
+	svcPayWhBody, _ := json.Marshal(map[string]any{
+		"event":      "pay.order.succeeded",
+		"orderNo":    "PO_V1_777",
+		"mchOrderNo": t20Co.OrderNo,
+		"state":      "SUCCESS",
+		"amount":     4900,
+	})
+	svcPayWhReq := httptest.NewRequest(http.MethodPost, "/api/sub/webhook/pay", bytes.NewReader(svcPayWhBody))
+	svcPayWhReq.Header.Set("Content-Type", "application/json")
+	svcPayWhReq.Header.Set("Authorization", "Bearer "+paySvcJWT)
+	svcPayWhW := httptest.NewRecorder()
+	rV1.ServeHTTP(svcPayWhW, svcPayWhReq)
+	if svcPayWhW.Code != http.StatusOK {
+		t.Fatalf("svc-pay service token webhook failed: %d %s", svcPayWhW.Code, svcPayWhW.Body.String())
+	}
+	var svcPayFul FulfillResult
+	_ = json.Unmarshal(svcPayWhW.Body.Bytes(), &svcPayFul)
+	if svcPayFul.Order.Status != "paid" || svcPayFul.Subscription.PlanCode != "pro" {
+		t.Fatalf("expected paid pro subscription after svc-pay v1 webhook, got %+v", svcPayFul)
 	}
 }

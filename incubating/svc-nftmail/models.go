@@ -94,6 +94,7 @@ type MailMessage struct {
 	Folder                  string     `gorm:"column:folder;size:32;not null;default:inbox" json:"folder"`
 	PostageCredits          int64      `gorm:"column:postage_credits;not null;default:0" json:"postageCredits"`
 	PostageStatus           string     `gorm:"column:postage_status;size:32;not null;default:none" json:"postageStatus"`
+	PostageHoldID           string     `gorm:"column:postage_hold_id;size:128;not null;default:''" json:"postageHoldId,omitempty"`
 	GatePassed              bool       `gorm:"column:gate_passed;not null;default:false" json:"gatePassed"`
 	ReadAt                  *time.Time `gorm:"column:read_at" json:"readAt,omitempty"`
 	CreatedAt               time.Time  `gorm:"column:created_at;autoCreateTime" json:"createdAt"`

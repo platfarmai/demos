@@ -1,0 +1,61 @@
+# svc-vision — 视频监控服务（ONVIF/RTSP 摄像头、FFmpeg 录像、HLS 直播、告警）。
+# 媒体路由（HLS/WS/下载）走 /media/* 公开段，由服务自行校验短时签名 token（VISION_MEDIA_SECRET，未配置时自动生成 32 字节随机密钥）。
+# 录像持久化走 MinIO（S3_*），容器文件系统仅存直播段与在制分片 → 满足无状态纪律。
+manifest: v1
+id: svc-vision
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/vision
+  strip_path: false
+  public_routes:
+    - GET /public/*
+    - GET /console/*
+    - GET /media/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理摄像头接入、存储告警配置与控制指令 }
+    - { name: viewer, desc: 观看实时预览、录像回放与查看告警 }
+  bootstrap: platform-admin=admin
+
+admin_ui:
+  path: /console
+  embed: true
+  title: 视频监控
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - VISION_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - VISION_MEDIA_SECRET
+    - VISION_S3_BUCKET
+    - VISION_SCAN_CIDRS
+    - S3_ENDPOINT
+    - S3_ACCESS_KEY
+    - S3_SECRET_KEY
+
+data:
+  database: pf_svc_vision
+
+test:
+  command: /contract-test

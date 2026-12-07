@@ -4,7 +4,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,21 +14,114 @@ import (
 	"html"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/platfarmai/sdk/go/pfclient"
+	"github.com/platfarmai/sdk/go/pfnet"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	"platfarm/svc-pay/channel"
 )
 
+type paySigCtxKey struct{}
+
+type paySigRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (rt *paySigRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if sig, _ := req.Context().Value(paySigCtxKey{}).(string); sig != "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("X-PF-Pay-Signature", sig)
+	}
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+func withPayWebhookSignature(ctx context.Context, sig string) context.Context {
+	if sig == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, paySigCtxKey{}, sig)
+}
+
+func buildPayWebhookSignature(payload []byte) string {
+	secret := strings.TrimSpace(os.Getenv("PAY_WEBHOOK_SECRET"))
+	if secret == "" {
+		return ""
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts + "."))
+	mac.Write(payload)
+	return fmt.Sprintf("t=%s,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
+}
+
+func isSandboxEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PAY_SANDBOX"))) {
+	case "on", "true", "1":
+		return true
+	default:
+		return false
+	}
+}
+
+func isRelativeGatewayWebhookPath(raw string) bool {
+	p := strings.TrimSpace(raw)
+	return strings.HasPrefix(p, "/api/") &&
+		!strings.HasPrefix(p, "//") &&
+		!strings.HasPrefix(p, "/\\") &&
+		!strings.ContainsAny(p, "\r\n\t")
+}
+
+func validatePayNotifyURL(raw string) error {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return nil
+	}
+	if isRelativeGatewayWebhookPath(u) {
+		return nil
+	}
+	lower := strings.ToLower(u)
+	allowLocal := os.Getenv("PFNET_ALLOW_LOCAL_TEST") == "1" || os.Getenv("PF_ALLOW_LOCAL_WEBHOOKS") == "1"
+	if !strings.HasPrefix(lower, "https://") && !(allowLocal && strings.HasPrefix(lower, "http://")) {
+		return errors.New("notifyUrl must be a relative /api/... gateway path or an external https:// URL")
+	}
+	return pfnet.ValidateExternalURL(u)
+}
+
 type payService struct {
-	db  *gorm.DB
-	box *secretBox
+	db    *gorm.DB
+	box   *secretBox
+	pfc   *pfclient.Client
+	extHC *http.Client
+}
+
+func newPayService(ormDB *gorm.DB) *payService {
+	pfc := pfclient.New(pfclient.Config{
+		GatewayURL:   os.Getenv("GATEWAY_URL"),
+		AuthURL:      os.Getenv("AUTH_URL"),
+		ClientID:     os.Getenv("PF_CLIENT_ID"),
+		ClientSecret: os.Getenv("PF_CLIENT_SECRET"),
+		StaticToken:  os.Getenv("PF_SERVICE_TOKEN"),
+		HTTPClient: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: &paySigRoundTripper{base: http.DefaultTransport},
+		},
+	})
+	return &payService{
+		db:    ormDB,
+		box:   mustInitSecretBox(ormDB),
+		pfc:   pfc,
+		extHC: pfnet.NewSafeExternalClient(8 * time.Second),
+	}
 }
 
 func newID(prefix string) string {
@@ -81,14 +176,15 @@ func canTransfer(claims *Claims) bool {
 	if claims.Role == "admin" {
 		return true
 	}
-	return slices.Contains(claims.Scopes, "pay.transfer.write") ||
-		slices.Contains(claims.Scopes, "svc-pay:pay.transfer.write") ||
-		slices.Contains(claims.Scopes, "svc-pay")
+	return claims.HasScope("pay.transfer.write") || claims.HasScope("svc-pay:pay.transfer.write")
 }
 
-// loadChannelForUse 读取并解密某租户的渠道配置；sandbox 在启用时允许免配置使用。
+// loadChannelForUse 读取并解密某租户的渠道配置；sandbox 仅在显式开启 PAY_SANDBOX=on|true|1 时允许使用。
 func (s *payService) loadChannelForUse(ctx context.Context, tenantID int, ifCode string) (channel.Driver, map[string]string, error) {
 	ifCode = strings.ToLower(strings.TrimSpace(ifCode))
+	if ifCode == "sandbox" && !isSandboxEnabled() {
+		return nil, nil, fmt.Errorf("支付渠道 sandbox 默认已关闭（需配置 PAY_SANDBOX=on 开启）")
+	}
 	drv, err := channel.Get(ifCode)
 	if err != nil {
 		return nil, nil, err
@@ -96,7 +192,7 @@ func (s *payService) loadChannelForUse(ctx context.Context, tenantID int, ifCode
 	var row PayChannelConfig
 	qErr := s.db.WithContext(ctx).Where("tenant_id = ? AND if_code = ?", tenantID, ifCode).First(&row).Error
 	if qErr != nil {
-		if drv.Meta().ParamsOptional && os.Getenv("PAY_SANDBOX") != "off" {
+		if drv.Meta().ParamsOptional && isSandboxEnabled() {
 			return drv, map[string]string{}, nil
 		}
 		return nil, nil, fmt.Errorf("支付渠道 %s 尚未配置", ifCode)
@@ -112,6 +208,8 @@ func (s *payService) loadChannelForUse(ctx context.Context, tenantID int, ifCode
 type createOrderReq struct {
 	MchOrderNo    string            `json:"mchOrderNo"`
 	IfCode        string            `json:"ifCode"`
+	BizOrderNo    string            `json:"bizOrderNo"`
+	Channel       string            `json:"channel"`
 	WayCode       string            `json:"wayCode"`
 	Amount        int64             `json:"amount"`
 	Currency      string            `json:"currency"`
@@ -136,11 +234,23 @@ func (s *payService) handleCreateOrder() gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
 			return
 		}
-		in.MchOrderNo = strings.TrimSpace(in.MchOrderNo)
-		in.IfCode = strings.ToLower(strings.TrimSpace(in.IfCode))
+		in.MchOrderNo = nonEmptyStr(in.MchOrderNo, in.BizOrderNo)
+		in.IfCode = strings.ToLower(nonEmptyStr(in.IfCode, in.Channel))
+		in.NotifyURL = strings.TrimSpace(in.NotifyURL)
 		if in.MchOrderNo == "" || in.IfCode == "" || in.Amount <= 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "mchOrderNo, ifCode and positive amount are required"})
 			return
+		}
+		if err := validatePayNotifyURL(in.NotifyURL); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid notifyUrl: " + err.Error()})
+			return
+		}
+		if in.TopupTenantID != nil && *in.TopupTenantID >= 0 {
+			isPureService := claims.TokenType == "service" && claims.CallerSvc == ""
+			if !claims.IsSuperAdmin() && !isPureService && *in.TopupTenantID != claims.TenantId {
+				c.JSON(http.StatusForbidden, gin.H{"error": "non-superadmin can only set topupTenantId to own tenantId"})
+				return
+			}
 		}
 
 		// 幂等重入检查：同租户相同 mchOrderNo 返回已有单据（金额/渠道不一致报 409）
@@ -404,49 +514,86 @@ func (s *payService) markOrderPaid(ctx context.Context, orderNo, channelOrderNo 
 }
 
 func (s *payService) afterOrderPaid(ord PayOrder) {
-	// 1. 若绑定了底座 svc-billing 充值租户，自动触发幂等充值
-	if ord.TopupTenantID >= 0 {
-		billingURL := strings.TrimRight(envOrDefault("BILLING_URL", "http://svc-billing:8080"), "/") + "/api/billing/topup"
-		payload, _ := json.Marshal(map[string]any{
-			"tenantId":       ord.TopupTenantID,
-			"amount":         ord.Amount,
-			"subject":        "pay:" + ord.OrderNo,
-			"idempotencyKey": "pay_topup_" + ord.OrderNo,
+	// 1. 若绑定了底座 svc-billing 充值租户，通过认证后的 pfclient 触发幂等充值
+	if ord.TopupTenantID >= 0 && s.pfc != nil {
+		bctx, bcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = s.pfc.BillingTopup(bctx, pfclient.LedgerMutationRequest{
+			TenantID:       ord.TopupTenantID,
+			Amount:         ord.Amount,
+			Subject:        "pay:" + ord.OrderNo,
+			IdempotencyKey: "pay_topup_" + ord.OrderNo,
 		})
-		hc := &http.Client{Timeout: 5 * time.Second}
-		if resp, err := hc.Post(billingURL, "application/json", bytes.NewReader(payload)); err == nil {
-			_ = resp.Body.Close()
-		}
+		bcancel()
 	}
 
-	// 2. 若下游业务配置了 notifyUrl，异步可靠投递支付通知
-	if ord.NotifyURL != "" && (strings.HasPrefix(ord.NotifyURL, "http://") || strings.HasPrefix(ord.NotifyURL, "https://")) {
-		payload, _ := json.Marshal(map[string]any{
-			"event":          "pay.order.succeeded",
-			"orderNo":        ord.OrderNo,
-			"mchOrderNo":     ord.MchOrderNo,
-			"ifCode":         ord.IfCode,
-			"amount":         ord.Amount,
-			"currency":       ord.Currency,
-			"state":          ord.State,
-			"channelOrderNo": ord.ChannelOrderNo,
-			"paidAt":         ord.PaidAt,
-		})
-		hc := &http.Client{Timeout: 8 * time.Second}
-		state := "FAILED"
-		for attempt := 0; attempt < 3; attempt++ {
-			resp, err := hc.Post(ord.NotifyURL, "application/json", bytes.NewReader(payload))
-			if err == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	// 2. 若下游业务配置了 notifyUrl：
+	//    - 相对网关路径（如 /api/sub/webhook/pay、/api/catalog/webhooks/pay）经 pfclient.DoJSON 携带服务凭证与 X-PF-Pay-Signature 投递；
+	//    - 外部 https:// URL 经 pfnet.ValidateExternalURL + pfnet.NewSafeExternalClient 防 SSRF 投递（绝不携带内部令牌）。
+	notifyTarget := strings.TrimSpace(ord.NotifyURL)
+	if notifyTarget == "" {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"event":          "pay.order.succeeded",
+		"orderNo":        ord.OrderNo,
+		"mchOrderNo":     ord.MchOrderNo,
+		"ifCode":         ord.IfCode,
+		"amount":         ord.Amount,
+		"currency":       ord.Currency,
+		"state":          ord.State,
+		"channelOrderNo": ord.ChannelOrderNo,
+		"paidAt":         ord.PaidAt,
+	})
+	state := "FAILED"
+	if isRelativeGatewayWebhookPath(notifyTarget) {
+		if s.pfc != nil {
+			for attempt := 0; attempt < 3; attempt++ {
+				if attempt > 0 {
+					time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+				}
+				sig := buildPayWebhookSignature(payload)
+				wctx, wcancel := context.WithTimeout(context.Background(), 6*time.Second)
+				err := s.pfc.DoJSON(withPayWebhookSignature(wctx, sig), http.MethodPost, notifyTarget, json.RawMessage(payload), nil)
+				wcancel()
+				if err == nil {
 					state = "DELIVERED"
 					break
 				}
 			}
-			time.Sleep(time.Duration(attempt+1) * time.Second)
 		}
-		_ = s.db.Model(&PayOrder{}).Where("order_no = ?", ord.OrderNo).Update("notify_state", state)
+	} else if err := validatePayNotifyURL(notifyTarget); err == nil {
+		extClient := s.extHC
+		if extClient == nil {
+			extClient = pfnet.NewSafeExternalClient(8 * time.Second)
+		}
+		for attempt := 0; attempt < 3; attempt++ {
+			if attempt > 0 {
+				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+			}
+			sig := buildPayWebhookSignature(payload)
+			wctx, wcancel := context.WithTimeout(context.Background(), 8*time.Second)
+			req, rErr := http.NewRequestWithContext(wctx, http.MethodPost, notifyTarget, bytes.NewReader(payload))
+			if rErr != nil {
+				wcancel()
+				break
+			}
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+			if sig != "" {
+				req.Header.Set("X-PF-Pay-Signature", sig)
+			}
+			resp, dErr := extClient.Do(req)
+			if dErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					state = "DELIVERED"
+					wcancel()
+					break
+				}
+			}
+			wcancel()
+		}
 	}
+	_ = s.db.Model(&PayOrder{}).Where("order_no = ?", ord.OrderNo).Update("notify_state", state)
 }
 
 // ── 2. 原路退款与查退 ────────────────────────────────────────
@@ -459,17 +606,22 @@ func (s *payService) handleCreateRefund() gin.HandlerFunc {
 			return
 		}
 		var in struct {
-			OrderNo     string `json:"orderNo"`
-			MchOrderNo  string `json:"mchOrderNo"`
-			MchRefundNo string `json:"mchRefundNo"`
-			Amount      int64  `json:"amount"`
-			Reason      string `json:"reason"`
+			OrderNo      string `json:"orderNo"`
+			PayOrderNo   string `json:"payOrderNo"`
+			MchOrderNo   string `json:"mchOrderNo"`
+			MchRefundNo  string `json:"mchRefundNo"`
+			Amount       int64  `json:"amount"`
+			RefundAmount int64  `json:"refundAmount"`
+			Reason       string `json:"reason"`
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
 			return
 		}
-		targetOrderKey := nonEmptyStr(in.OrderNo, in.MchOrderNo)
+		targetOrderKey := nonEmptyStr(in.OrderNo, in.PayOrderNo, in.MchOrderNo)
+		if in.Amount <= 0 && in.RefundAmount > 0 {
+			in.Amount = in.RefundAmount
+		}
 		in.MchRefundNo = strings.TrimSpace(in.MchRefundNo)
 		if targetOrderKey == "" || in.MchRefundNo == "" || in.Amount <= 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "orderNo/mchOrderNo, mchRefundNo and positive amount required"})
@@ -566,7 +718,7 @@ func (s *payService) handleCreateRefund() gin.HandlerFunc {
 			return tx.Model(&PayRefund{}).Where("refund_no = ?", refundNo).Updates(updates).Error
 		})
 
-		emitPayAudit(claims.TenantId, callerTag(claims, c), "pay.refund.create", refundNo, fmt.Sprintf("order=%s amount=%d state=%s", ordSnapshot.OrderNo, in.Amount, res.State))
+		s.emitPayAudit(claims.TenantId, callerTag(claims, c), "pay.refund.create", refundNo, fmt.Sprintf("order=%s amount=%d state=%s", ordSnapshot.OrderNo, in.Amount, res.State))
 
 		var finalRef PayRefund
 		_ = s.db.WithContext(c.Request.Context()).Where("refund_no = ?", refundNo).First(&finalRef)
@@ -645,9 +797,10 @@ func (s *payService) handleCreateTransfer() gin.HandlerFunc {
 			return
 		}
 
+		tenantScopedIdem := fmt.Sprintf("%d:%s", claims.TenantId, idem)
 		var existing PayTransfer
 		if err := s.db.WithContext(c.Request.Context()).
-			Where("idempotency_key = ? OR (tenant_id = ? AND mch_transfer_no = ?)", idem, claims.TenantId, in.MchTransferNo).
+			Where("tenant_id = ? AND (idempotency_key = ? OR mch_transfer_no = ?)", claims.TenantId, tenantScopedIdem, in.MchTransferNo).
 			First(&existing).Error; err == nil {
 			c.JSON(http.StatusOK, existing)
 			return
@@ -680,7 +833,7 @@ func (s *payService) handleCreateTransfer() gin.HandlerFunc {
 			PayeeName:      strings.TrimSpace(in.PayeeName),
 			Remark:         strings.TrimSpace(in.Remark),
 			State:          channel.StateWaiting,
-			IdempotencyKey: idem,
+			IdempotencyKey: tenantScopedIdem,
 			Actor:          callerTag(claims, c),
 		}
 		if err := s.db.WithContext(c.Request.Context()).Create(tr).Error; err != nil {
@@ -711,7 +864,7 @@ func (s *payService) handleCreateTransfer() gin.HandlerFunc {
 			updates["completed_at"] = now
 		}
 		_ = s.db.WithContext(c.Request.Context()).Model(&PayTransfer{}).Where("transfer_no = ?", transferNo).Updates(updates)
-		emitPayAudit(claims.TenantId, tr.Actor, "pay.transfer.create", transferNo, fmt.Sprintf("to=%s amount=%d %s state=%s", tr.PayeeAccount, tr.Amount, tr.Currency, res.State))
+		s.emitPayAudit(claims.TenantId, tr.Actor, "pay.transfer.create", transferNo, fmt.Sprintf("to=%s amount=%d %s state=%s", tr.PayeeAccount, tr.Amount, tr.Currency, res.State))
 
 		_ = s.db.WithContext(c.Request.Context()).Where("transfer_no = ?", transferNo).First(tr)
 		c.JSON(http.StatusOK, tr)
@@ -810,6 +963,10 @@ func (s *payService) handleChannelWebhook() gin.HandlerFunc {
 		}
 		if ev.Kind == "pay" && ev.OrderNo != "" && ev.State == channel.StateSuccess {
 			if err := s.markOrderPaid(c.Request.Context(), ev.OrderNo, ev.ChannelNo, ev.Amount); err != nil {
+				if strings.Contains(err.Error(), "amount mismatch") || errors.Is(err, gorm.ErrRecordNotFound) {
+					c.String(http.StatusBadRequest, err.Error())
+					return
+				}
 				c.String(http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -837,7 +994,7 @@ func (s *payService) handleCheckoutPage() gin.HandlerFunc {
 		amtStr := channel.FormatMinorToDecimal(ord.Amount, ord.Currency)
 		badge := ord.State
 		actions := ""
-		if ord.State == channel.StateWaiting && ord.IfCode == "sandbox" && os.Getenv("PAY_SANDBOX") != "off" {
+		if ord.State == channel.StateWaiting && ord.IfCode == "sandbox" && isSandboxEnabled() {
 			actions = fmt.Sprintf(`
 			<form method="post" action="/api/pay/checkout/%s" style="display:flex;gap:12px;margin-top:20px;">
 				<button name="action" value="pay" style="flex:1;padding:12px;border:0;border-radius:8px;background:#16a34a;color:#fff;font-weight:600;cursor:pointer;">✅ 模拟支付成功 (%s %s)</button>
@@ -879,7 +1036,7 @@ func (s *payService) handleCheckoutPage() gin.HandlerFunc {
 
 func (s *payService) handleSandboxAction() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if os.Getenv("PAY_SANDBOX") == "off" {
+		if !isSandboxEnabled() {
 			c.JSON(http.StatusForbidden, gin.H{"error": "sandbox disabled"})
 			return
 		}
@@ -925,21 +1082,21 @@ func formatOrderResp(ord *PayOrder, deduplicated bool) gin.H {
 	}
 }
 
-func emitPayAudit(tenantID int, actor, action, target, detail string) {
+func (s *payService) emitPayAudit(tenantID int, actor, action, target, detail string) {
 	go func() {
-		auditURL := strings.TrimRight(envOrDefault("AUDIT_INTERNAL_URL", "http://svc-audit:8080/internal/audit/events"), "/")
-		raw, _ := json.Marshal(map[string]any{
-			"tenantId": tenantID,
-			"service":  "svc-pay",
-			"actor":    actor,
-			"action":   action,
-			"target":   target,
-			"detail":   detail,
-		})
-		hc := &http.Client{Timeout: 1500 * time.Millisecond}
-		if resp, err := hc.Post(auditURL, "application/json", bytes.NewReader(raw)); err == nil {
-			_ = resp.Body.Close()
+		if s.pfc == nil {
+			return
 		}
+		actx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		_ = s.pfc.AuditRecord(actx, pfclient.AuditEvent{
+			TenantID: tenantID,
+			Service:  "svc-pay",
+			Actor:    actor,
+			Action:   action,
+			Target:   target,
+			Detail:   detail,
+		})
 	}()
 }
 
@@ -950,11 +1107,4 @@ func nonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func envOrDefault(k, def string) string {
-	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-		return v
-	}
-	return def
 }

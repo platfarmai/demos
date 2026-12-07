@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -244,5 +245,68 @@ func FormatMinorToDecimal(amount int64, currency string) string {
 			amount = -amount
 		}
 		return fmt.Sprintf("%s%d.%02d", sign, amount/100, amount%100)
+	}
+}
+
+// ParseDecimalToMinor 将金额字符串（如 "19.90"）无损解析为最小货币单位整数（如 1990）。
+func ParseDecimalToMinor(val string, currency string) (int64, error) {
+	s := strings.TrimSpace(val)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return 0, fmt.Errorf("invalid amount %q", val)
+	}
+	s = strings.TrimPrefix(s, "+")
+	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "JPY", "KRW", "VND":
+		if idx := strings.IndexByte(s, '.'); idx >= 0 {
+			frac := s[idx+1:]
+			for i := 0; i < len(frac); i++ {
+				if frac[i] != '0' {
+					return 0, fmt.Errorf("fractional amount %q invalid for %s", val, currency)
+				}
+			}
+			s = s[:idx]
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid amount %q", val)
+		}
+		return n, nil
+	default:
+		wholeStr := s
+		fracStr := ""
+		if idx := strings.IndexByte(s, '.'); idx >= 0 {
+			wholeStr = s[:idx]
+			fracStr = s[idx+1:]
+			if strings.Contains(fracStr, ".") {
+				return 0, fmt.Errorf("invalid amount %q", val)
+			}
+			if len(fracStr) > 2 {
+				for i := 2; i < len(fracStr); i++ {
+					if fracStr[i] != '0' {
+						return 0, fmt.Errorf("too many decimal places in %q", val)
+					}
+				}
+				fracStr = fracStr[:2]
+			}
+		}
+		if wholeStr == "" {
+			wholeStr = "0"
+		}
+		for len(fracStr) < 2 {
+			fracStr += "0"
+		}
+		whole, err := strconv.ParseInt(wholeStr, 10, 64)
+		if err != nil || whole < 0 {
+			return 0, fmt.Errorf("invalid whole amount %q", val)
+		}
+		frac, err := strconv.ParseInt(fracStr, 10, 64)
+		if err != nil || frac < 0 || frac >= 100 {
+			return 0, fmt.Errorf("invalid fractional amount %q", val)
+		}
+		total := whole*100 + frac
+		if total <= 0 {
+			return 0, fmt.Errorf("non-positive amount %q", val)
+		}
+		return total, nil
 	}
 }

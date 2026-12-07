@@ -26,15 +26,13 @@ func pathID(c *gin.Context, name string) (int64, bool) {
 
 func listReposHandler(db *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		repos, err := loadRepos(c.Request.Context(), db, false)
+		tid := currentTenantID(c)
+		repos, err := loadReposForTenant(c.Request.Context(), db, tid, false)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		if repos == nil {
-			repos = []Repo{}
-		}
-		c.JSON(http.StatusOK, gin.H{"repos": repos})
+		c.JSON(http.StatusOK, gin.H{"repos": redactRepos(repos)})
 	}
 }
 
@@ -55,15 +53,33 @@ func createRepoHandler(db *pgxpool.Pool) gin.HandlerFunc {
 		if in.PollEnabled != nil {
 			enabled = *in.PollEnabled
 		}
-		row := db.QueryRow(c.Request.Context(), `INSERT INTO repos (owner, name, token, branch, poll_enabled, created_by)
-			VALUES ($1,$2,$3,$4,$5,$6) RETURNING `+repoCols,
-			in.Owner, in.Name, in.Token, in.Branch, enabled, c.GetString("userId"))
+		tid := currentTenantID(c)
+		if db == nil && ormDB != nil {
+			r := Repo{
+				TenantID:    tid,
+				Owner:       in.Owner,
+				Name:        in.Name,
+				Token:       in.Token,
+				Branch:      in.Branch,
+				PollEnabled: enabled,
+				CreatedBy:   c.GetString("userId"),
+			}
+			if err := ormDB.WithContext(c.Request.Context()).Create(&r).Error; err != nil {
+				c.JSON(http.StatusConflict, gin.H{"error": "创建失败（可能已存在）: " + err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"repo": redactRepo(r)})
+			return
+		}
+		row := db.QueryRow(c.Request.Context(), `INSERT INTO repos (tenant_id, owner, name, token, branch, poll_enabled, created_by)
+			VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING `+repoCols,
+			tid, in.Owner, in.Name, in.Token, in.Branch, enabled, c.GetString("userId"))
 		r, err := scanRepo(row)
 		if err != nil {
 			c.JSON(http.StatusConflict, gin.H{"error": "创建失败（可能已存在）: " + err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"repo": r})
+		c.JSON(http.StatusOK, gin.H{"repo": redactRepo(r)})
 	}
 }
 
@@ -83,8 +99,42 @@ func updateRepoHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
-		if in.Token != nil {
-			if _, err := db.Exec(ctx, `UPDATE repos SET token=$1 WHERE id=$2`, *in.Token, id); err != nil {
+		tid := currentTenantID(c)
+		existing, err := getRepoForTenant(ctx, db, tid, id)
+		if err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+			return
+		}
+		if db == nil && ormDB != nil {
+			updates := map[string]any{}
+			if in.Token != nil && *in.Token != redactedSecretMask {
+				updates["token"] = *in.Token
+			}
+			if in.Branch != nil {
+				updates["branch"] = *in.Branch
+				if existing.Branch != *in.Branch {
+					updates["last_commit_at"] = nil
+				}
+			}
+			if in.PollEnabled != nil {
+				updates["poll_enabled"] = *in.PollEnabled
+			}
+			if len(updates) > 0 {
+				if err := ormDB.WithContext(ctx).Model(&Repo{}).Where("id = ? AND tenant_id = ?", id, tid).Updates(updates).Error; err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+					return
+				}
+			}
+			r, err := getRepoForTenant(ctx, db, tid, id)
+			if err != nil {
+				c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"repo": redactRepo(r)})
+			return
+		}
+		if in.Token != nil && *in.Token != redactedSecretMask {
+			if _, err := db.Exec(ctx, `UPDATE repos SET token=$1 WHERE id=$2 AND tenant_id=$3`, *in.Token, id, tid); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
@@ -93,23 +143,23 @@ func updateRepoHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			// 切分支时清掉增量水位，下次轮询自动回填新分支（sha 唯一约束去重）
 			if _, err := db.Exec(ctx, `UPDATE repos SET branch=$1,
 				last_commit_at = CASE WHEN branch <> $1 THEN NULL ELSE last_commit_at END
-				WHERE id=$2`, *in.Branch, id); err != nil {
+				WHERE id=$2 AND tenant_id=$3`, *in.Branch, id, tid); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
 		}
 		if in.PollEnabled != nil {
-			if _, err := db.Exec(ctx, `UPDATE repos SET poll_enabled=$1 WHERE id=$2`, *in.PollEnabled, id); err != nil {
+			if _, err := db.Exec(ctx, `UPDATE repos SET poll_enabled=$1 WHERE id=$2 AND tenant_id=$3`, *in.PollEnabled, id, tid); err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
 		}
-		r, err := getRepo(ctx, db, id)
+		r, err := getRepoForTenant(ctx, db, tid, id)
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"repo": r})
+		c.JSON(http.StatusOK, gin.H{"repo": redactRepo(r)})
 	}
 }
 
@@ -119,8 +169,27 @@ func deleteRepoHandler(db *pgxpool.Pool) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		if _, err := db.Exec(c.Request.Context(), `DELETE FROM repos WHERE id=$1`, id); err != nil {
+		tid := currentTenantID(c)
+		if db == nil && ormDB != nil {
+			res := ormDB.WithContext(c.Request.Context()).Where("id = ? AND tenant_id = ?", id, tid).Delete(&Repo{})
+			if res.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
+				return
+			}
+			if res.RowsAffected == 0 {
+				c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+			return
+		}
+		tag, err := db.Exec(c.Request.Context(), `DELETE FROM repos WHERE id=$1 AND tenant_id=$2`, id, tid)
+		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"ok": true})
@@ -133,7 +202,8 @@ func pollRepoHandler(db *pgxpool.Pool, ai *aiClient) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		repo, err := getRepo(c.Request.Context(), db, id)
+		tid := currentTenantID(c)
+		repo, err := getRepoForTenant(c.Request.Context(), db, tid, id)
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
 			return
@@ -155,7 +225,8 @@ func analyzeRepoHandler(db *pgxpool.Pool, ai *aiClient) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		repo, err := getRepo(c.Request.Context(), db, id)
+		tid := currentTenantID(c)
+		repo, err := getRepoForTenant(c.Request.Context(), db, tid, id)
 		if err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
 			return
@@ -178,12 +249,16 @@ func listCommitsHandler(db *pgxpool.Pool) gin.HandlerFunc {
 		if !ok {
 			return
 		}
+		ctx := c.Request.Context()
+		if _, err := getRepoForTenant(ctx, db, currentTenantID(c), id); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+			return
+		}
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 		if limit <= 0 || limit > 200 {
 			limit = 50
 		}
 		offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
-		ctx := c.Request.Context()
 		var total int
 		if err := db.QueryRow(ctx, `SELECT count(*) FROM commits WHERE repo_id=$1`, id).Scan(&total); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -232,6 +307,10 @@ func listAnalysesHandler(db *pgxpool.Pool) gin.HandlerFunc {
 		if !ok {
 			return
 		}
+		if _, err := getRepoForTenant(c.Request.Context(), db, currentTenantID(c), id); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+			return
+		}
 		kind := c.Query("kind")
 		limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
 		if limit <= 0 || limit > 50 {
@@ -276,7 +355,7 @@ func listAnalysesHandler(db *pgxpool.Pool) gin.HandlerFunc {
 func overviewHandler(db *pgxpool.Pool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
-		repos, err := loadRepos(ctx, db, false)
+		repos, err := loadReposForTenant(ctx, db, currentTenantID(c), false)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -295,7 +374,11 @@ func overviewHandler(db *pgxpool.Pool) gin.HandlerFunc {
 		}
 		out := []card{}
 		for _, r := range repos {
-			k := card{Repo: r}
+			k := card{Repo: redactRepo(r)}
+			if db == nil {
+				out = append(out, k)
+				continue
+			}
 			_ = db.QueryRow(ctx, `SELECT
 					count(*) FILTER (WHERE committed_at > now() - interval '7 days'),
 					count(*) FILTER (WHERE committed_at > now() - interval '30 days'),
@@ -329,6 +412,10 @@ func trendsHandler(db *pgxpool.Pool) gin.HandlerFunc {
 			return
 		}
 		ctx := c.Request.Context()
+		if _, err := getRepoForTenant(ctx, db, currentTenantID(c), id); err != nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "仓库不存在"})
+			return
+		}
 		type week struct {
 			WeekStart        time.Time `json:"weekStart"`
 			Commits          int       `json:"commits"`

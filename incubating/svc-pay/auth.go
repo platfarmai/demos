@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -42,7 +41,7 @@ func v1Identity(c *gin.Context, requiredScope string) (*Claims, error) {
 	if strings.HasPrefix(hdr, "Bearer ") {
 		claims, err := pfauth.Verify(strings.TrimPrefix(hdr, "Bearer "))
 		if err == nil && claims.TokenType == "app" {
-			if requiredScope == "" || slices.Contains(claims.Scopes, requiredScope) {
+			if requiredScope == "" || claims.HasScope(requiredScope) || claims.HasScope("svc-pay:"+requiredScope) {
 				return claims, nil
 			}
 			return nil, errors.New("missing required open_api scope: " + requiredScope)

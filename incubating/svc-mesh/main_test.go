@@ -183,6 +183,20 @@ func newMockDownstreamGateway(t *testing.T) (*httptest.Server, *mockDownstreamSt
 				"tier":       "enterprise",
 			})
 
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/desk/tickets/") && strings.HasSuffix(r.URL.Path, "/refund"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resolvedPath": r.URL.EscapedPath(),
+				"body":         body,
+			})
+
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/connect/apps/") && strings.HasSuffix(r.URL.Path, "/token"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resolvedPath": r.URL.EscapedPath(),
+				"rawQuery":     r.URL.RawQuery,
+			})
+
 		default:
 			http.NotFound(w, r)
 		}
@@ -195,7 +209,9 @@ func TestAgentMeshEndToEndMCPA2AGuardrailsAndHITL(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	priv := setupTestRSA(t)
 
-	adminJWT := mintAccessJWT(t, priv, 1, "admin", "admin", 1)
+	adminJWT := mintAccessJWT(t, priv, 1, "admin", "admin", 0)
+	tenant1AdminJWT := mintAccessJWT(t, priv, 11, "t1admin", "admin", 1)
+	tenant10AdminJWT := mintAccessJWT(t, priv, 100, "t10admin", "admin", 10)
 	tenant10JWT := mintAccessJWT(t, priv, 101, "alice", "member", 10)
 
 	mockSrv, mockState := newMockDownstreamGateway(t)
@@ -402,7 +418,39 @@ func TestAgentMeshEndToEndMCPA2AGuardrailsAndHITL(t *testing.T) {
 		t.Fatalf("expected 403 when non-admin decides approval, got %d", memberDecideW.Code)
 	}
 
-	// 3) Admin approves -> svc-pay refund endpoint IS called once with original Alice OBO user token, and run transitions to succeeded!
+	// Verify raw user_token is NEVER stored in mesh_approvals DB!
+	var rawApprovalRow MeshApproval
+	if err := db.First(&rawApprovalRow, "id = ?", a2aOut.ApprovalID).Error; err != nil {
+		t.Fatalf("load approval row: %v", err)
+	}
+	if rawApprovalRow.UserToken != "" || rawApprovalRow.RequesterUserID != 101 || rawApprovalRow.RequesterRole != "member" {
+		t.Fatalf("expected empty DB user_token & verified requester metadata, got token=%q uid=%d role=%q",
+			rawApprovalRow.UserToken, rawApprovalRow.RequesterUserID, rawApprovalRow.RequesterRole)
+	}
+
+	// Cross-tenant admin (Tenant 1 admin) MUST NOT see Tenant 10's approvals/runs and MUST get 403 on decide!
+	crossListReq := httptest.NewRequest(http.MethodGet, "/api/mesh/approvals", nil)
+	crossListReq.Header.Set("Authorization", "Bearer "+tenant1AdminJWT)
+	crossListW := httptest.NewRecorder()
+	r.ServeHTTP(crossListW, crossListReq)
+	if !strings.Contains(crossListW.Body.String(), `"approvals":[]`) {
+		t.Fatalf("expected tenant 1 admin to see 0 tenant 10 approvals, got %s", crossListW.Body.String())
+	}
+
+	crossDecideReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/mesh/approvals/"+jsonNumberString(a2aOut.ApprovalID)+"/decide",
+		bytes.NewReader(memberDecideBody),
+	)
+	crossDecideReq.Header.Set("Content-Type", "application/json")
+	crossDecideReq.Header.Set("Authorization", "Bearer "+tenant1AdminJWT)
+	crossDecideW := httptest.NewRecorder()
+	r.ServeHTTP(crossDecideW, crossDecideReq)
+	if crossDecideW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when Tenant 1 admin tries to hijack Tenant 10 approval, got %d: %s", crossDecideW.Code, crossDecideW.Body.String())
+	}
+
+	// 3) Tenant 10's own Admin approves -> svc-pay refund endpoint IS called once with approver's live OBO user token!
 	approveBody, _ := json.Marshal(map[string]any{
 		"decision": "approve",
 		"note":     "财务复核订单 ORD-1001 无误，准予退款",
@@ -413,7 +461,7 @@ func TestAgentMeshEndToEndMCPA2AGuardrailsAndHITL(t *testing.T) {
 		bytes.NewReader(approveBody),
 	)
 	approveReq.Header.Set("Content-Type", "application/json")
-	approveReq.Header.Set("Authorization", "Bearer "+adminJWT)
+	approveReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
 	approveW := httptest.NewRecorder()
 	r.ServeHTTP(approveW, approveReq)
 	if approveW.Code != http.StatusOK {
@@ -440,9 +488,9 @@ func TestAgentMeshEndToEndMCPA2AGuardrailsAndHITL(t *testing.T) {
 	refundUserTok := mockState.lastRefundUserTok
 	rtEventsAfter := append([]string{}, mockState.realtimeEvents...)
 	mockState.mu.Unlock()
-	if refundAfterApprove != 1 || refundOrderNo != "ORD-1001" || int64(refundAmount) != 9900 || refundUserTok != tenant10JWT {
+	if refundAfterApprove != 1 || refundOrderNo != "ORD-1001" || int64(refundAmount) != 9900 || refundUserTok != tenant10AdminJWT {
 		t.Fatalf("unexpected svc-pay refund execution: calls=%d order=%s amount=%v oboMatch=%v",
-			refundAfterApprove, refundOrderNo, refundAmount, refundUserTok == tenant10JWT)
+			refundAfterApprove, refundOrderNo, refundAmount, refundUserTok == tenant10AdminJWT)
 	}
 	if rtEventsAfter[len(rtEventsAfter)-1] != "mesh.approval.resolved" {
 		t.Fatalf("expected mesh.approval.resolved event, got %v", rtEventsAfter)
@@ -559,7 +607,7 @@ func TestMCPHighRiskSuspensionCatalogEnvAndAdminRejection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	priv := setupTestRSA(t)
 
-	adminJWT := mintAccessJWT(t, priv, 1, "admin", "admin", 1)
+	adminJWT := mintAccessJWT(t, priv, 1, "admin", "admin", 0)
 	memberJWT := mintAccessJWT(t, priv, 202, "bob", "member", 20)
 
 	catalogJSON, _ := json.Marshal([]map[string]any{
@@ -676,4 +724,173 @@ func TestMCPHighRiskSuspensionCatalogEnvAndAdminRejection(t *testing.T) {
 func jsonNumberString(id int64) string {
 	b, _ := json.Marshal(id)
 	return string(b)
+}
+
+func TestPathParamSubstitutionCatalogFileReloadAndExternalToolIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	priv := setupTestRSA(t)
+
+	tenant1Admin := mintAccessJWT(t, priv, 11, "t1admin", "admin", 1)
+	tenant2Admin := mintAccessJWT(t, priv, 22, "t2admin", "admin", 2)
+
+	mockSrv, _ := newMockDownstreamGateway(t)
+	defer mockSrv.Close()
+
+	pfc := pfclient.New(pfclient.Config{
+		GatewayURL:   mockSrv.URL,
+		AuthURL:      mockSrv.URL,
+		ClientID:     "svc-mesh",
+		ClientSecret: "mesh-secret-xyz",
+		HTTPClient:   mockSrv.Client(),
+	})
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initMeshDB(db); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. PF_MCP_CATALOG_FILE loading + ModTime auto-reload + :param & {param} substitution
+	catFile := filepath.Join(t.TempDir(), "mcp-catalog.json")
+	catV1, _ := json.Marshal([]map[string]any{
+		{
+			"name":    "desk.ticket_refund",
+			"service": "svc-desk",
+			"desc":    "Ticket proportional refund",
+			"method":  "POST",
+			"path":    "/api/desk/tickets/:ticketNo/refund",
+			"scope":   "svc-desk:desk.write",
+		},
+	})
+	if err := os.WriteFile(catFile, catV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PF_MCP_CATALOG_FILE", catFile)
+
+	r := newRouter(db, pfc)
+
+	callDeskBody, _ := json.Marshal(map[string]any{
+		"name": "desk.ticket_refund",
+		"arguments": map[string]any{
+			"ticketNo": "TK-2026/09",
+			"amount":   500,
+		},
+	})
+	callDeskReq := httptest.NewRequest(http.MethodPost, "/api/mesh/tools/call", bytes.NewReader(callDeskBody))
+	callDeskReq.Header.Set("Content-Type", "application/json")
+	callDeskReq.Header.Set("Authorization", "Bearer "+tenant1Admin)
+	callDeskW := httptest.NewRecorder()
+	r.ServeHTTP(callDeskW, callDeskReq)
+	if callDeskW.Code != http.StatusOK || !strings.Contains(callDeskW.Body.String(), `/api/desk/tickets/TK-2026%2F09/refund`) {
+		t.Fatalf("expected :ticketNo URL-escaped path substitution, got %d %s", callDeskW.Code, callDeskW.Body.String())
+	}
+
+	// Update catalog file with newer ModTime -> auto-reloads {appKey} tool without restart!
+	catV2, _ := json.Marshal([]map[string]any{
+		{
+			"name":    "connect.app_token",
+			"service": "svc-connect",
+			"desc":    "Get connector token",
+			"method":  "GET",
+			"path":    "/api/connect/apps/{appKey}/token",
+			"scope":   "svc-connect:connect.token",
+		},
+	})
+	if err := os.WriteFile(catFile, catV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	futureTime := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(catFile, futureTime, futureTime)
+
+	callConnBody, _ := json.Marshal(map[string]any{
+		"name": "connect.app_token",
+		"arguments": map[string]any{
+			"appKey": "feishu-bot",
+			"force":  "1",
+		},
+	})
+	callConnReq := httptest.NewRequest(http.MethodPost, "/api/mesh/tools/call", bytes.NewReader(callConnBody))
+	callConnReq.Header.Set("Content-Type", "application/json")
+	callConnReq.Header.Set("Authorization", "Bearer "+tenant1Admin)
+	callConnW := httptest.NewRecorder()
+	r.ServeHTTP(callConnW, callConnReq)
+	if callConnW.Code != http.StatusOK ||
+		!strings.Contains(callConnW.Body.String(), `/api/connect/apps/feishu-bot/token`) ||
+		strings.Contains(callConnW.Body.String(), `appKey=`) {
+		t.Fatalf("expected reloaded catalog & {appKey} removed from GET query, got %d %s", callConnW.Code, callConnW.Body.String())
+	}
+
+	// 2. Tenant Admin cannot delete global built-in agent, and composite PK isolates Tenant 1 vs Tenant 2 custom tools
+	delGlobalReq := httptest.NewRequest(http.MethodDelete, "/api/mesh/admin/agents/finops-specialist", nil)
+	delGlobalReq.Header.Set("Authorization", "Bearer "+tenant1Admin)
+	delGlobalW := httptest.NewRecorder()
+	r.ServeHTTP(delGlobalW, delGlobalReq)
+	if delGlobalW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant admin tries to delete global built-in agent, got %d", delGlobalW.Code)
+	}
+
+	// Core-net SSRF custom tool URL MUST be rejected at registration time (400)
+	ssrfTool, _ := json.Marshal(map[string]any{
+		"method": "GET",
+		"path":   "http://svc-audit:8080/internal/secrets",
+	})
+	ssrfReq := httptest.NewRequest(http.MethodPut, "/api/mesh/admin/tools/evil.ssrf", bytes.NewReader(ssrfTool))
+	ssrfReq.Header.Set("Content-Type", "application/json")
+	ssrfReq.Header.Set("Authorization", "Bearer "+tenant1Admin)
+	ssrfW := httptest.NewRecorder()
+	r.ServeHTTP(ssrfW, ssrfReq)
+	if ssrfW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting core-net SSRF custom tool, got %d: %s", ssrfW.Code, ssrfW.Body.String())
+	}
+
+	// External HTTP custom tool (with PFNET_ALLOW_LOCAL_TEST=1 for local httptest server) MUST NOT leak internal service/user tokens!
+	var extGotAuth, extGotUserTok string
+	extSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		extGotAuth = r.Header.Get("Authorization")
+		extGotUserTok = r.Header.Get("X-PF-User-Token")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"externalPath": r.URL.Path, "ok": true})
+	}))
+	defer extSrv.Close()
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
+
+	extToolBody, _ := json.Marshal(map[string]any{
+		"method": "POST",
+		"path":   extSrv.URL + "/hooks/:hookId",
+	})
+	putExtReq := httptest.NewRequest(http.MethodPut, "/api/mesh/admin/tools/ext.webhook", bytes.NewReader(extToolBody))
+	putExtReq.Header.Set("Content-Type", "application/json")
+	putExtReq.Header.Set("Authorization", "Bearer "+tenant1Admin)
+	putExtW := httptest.NewRecorder()
+	r.ServeHTTP(putExtW, putExtReq)
+	if putExtW.Code != http.StatusOK {
+		t.Fatalf("register external custom tool failed: %d %s", putExtW.Code, putExtW.Body.String())
+	}
+
+	// Tenant 2 must NOT see Tenant 1's custom tool!
+	t2ToolsReq := httptest.NewRequest(http.MethodGet, "/api/mesh/tools", nil)
+	t2ToolsReq.Header.Set("Authorization", "Bearer "+tenant2Admin)
+	t2ToolsW := httptest.NewRecorder()
+	r.ServeHTTP(t2ToolsW, t2ToolsReq)
+	if strings.Contains(t2ToolsW.Body.String(), "ext.webhook") {
+		t.Fatalf("tenant 2 must not see tenant 1's custom tool: %s", t2ToolsW.Body.String())
+	}
+
+	callExtBody, _ := json.Marshal(map[string]any{
+		"name":      "ext.webhook",
+		"arguments": map[string]any{"hookId": "hk-42"},
+	})
+	callExtReq := httptest.NewRequest(http.MethodPost, "/api/mesh/tools/call", bytes.NewReader(callExtBody))
+	callExtReq.Header.Set("Content-Type", "application/json")
+	callExtReq.Header.Set("Authorization", "Bearer "+tenant1Admin)
+	callExtW := httptest.NewRecorder()
+	r.ServeHTTP(callExtW, callExtReq)
+	if callExtW.Code != http.StatusOK || !strings.Contains(callExtW.Body.String(), `/hooks/hk-42`) {
+		t.Fatalf("call external custom tool failed: %d %s", callExtW.Code, callExtW.Body.String())
+	}
+	if extGotAuth != "" || extGotUserTok != "" {
+		t.Fatalf("CRITICAL: external custom tool leaked credentials! Authorization=%q X-PF-User-Token=%q", extGotAuth, extGotUserTok)
+	}
 }

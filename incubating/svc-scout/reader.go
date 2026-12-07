@@ -125,7 +125,9 @@ func (e *ScoutEngine) emitChallengeBlocked(ctx context.Context, tenantID int, ta
 	if e.pfc == nil {
 		return
 	}
-	_ = e.pfc.RealtimePush(ctx, pfclient.RealtimePushRequest{
+	rtCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = e.pfc.RealtimePush(rtCtx, pfclient.RealtimePushRequest{
 		TenantID: tenantID,
 		Topic:    "scout",
 		Event:    "scout.challenge_blocked",

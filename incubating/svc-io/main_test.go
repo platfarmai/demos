@@ -745,3 +745,190 @@ func TestSharedStringsXLSXAndJSONLCodecs(t *testing.T) {
 	}
 }
 
+func TestSSRFPathGuardZeroUserTokenAndTenantProfileIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	priv := setupTestRSA(t)
+
+	superAdminJWT := mintAccessJWT(t, priv, 1, "root", "admin", 0)
+	tenant10AdminJWT := mintAccessJWT(t, priv, 10, "t10admin", "admin", 10)
+	tenant20AdminJWT := mintAccessJWT(t, priv, 20, "t20admin", "admin", 20)
+
+	mockSrv, _ := newMockIOPlatformServer(t)
+	defer mockSrv.Close()
+
+	pfc := pfclient.New(pfclient.Config{
+		GatewayURL:   mockSrv.URL,
+		AuthURL:      mockSrv.URL,
+		ClientID:     "svc-io",
+		ClientSecret: "io-secret-xyz",
+		HTTPClient:   mockSrv.Client(),
+	})
+
+	db, err := pform.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initIODB(db); err != nil {
+		t.Fatal(err)
+	}
+
+	worker := newWorker(db, pfc)
+	worker.Start()
+	defer worker.Stop()
+
+	r := newRouter(db, pfc, worker)
+
+	// 1. External / internal-auth sourcePath & targetWebhook must be rejected (400/403)
+	badPaths := []string{
+		"https://evil.example.com/exfil",
+		"http://svc-config:8080/api/config/secrets",
+		"//evil.example.com/api/items",
+		"/auth/internal/keys",
+		"/api/../auth/keys",
+	}
+	for _, bad := range badPaths {
+		expBody, _ := json.Marshal(map[string]any{
+			"format":     "csv",
+			"sourcePath": bad,
+		})
+		expReq := httptest.NewRequest(http.MethodPost, "/api/io/exports", bytes.NewReader(expBody))
+		expReq.Header.Set("Content-Type", "application/json")
+		expReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+		expW := httptest.NewRecorder()
+		r.ServeHTTP(expW, expReq)
+		if expW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad sourcePath %q, got %d %s", bad, expW.Code, expW.Body.String())
+		}
+
+		impBody, _ := json.Marshal(map[string]any{
+			"rows":          []map[string]any{{"name": "A"}},
+			"targetWebhook": bad,
+		})
+		impReq := httptest.NewRequest(http.MethodPost, "/api/io/imports", bytes.NewReader(impBody))
+		impReq.Header.Set("Content-Type", "application/json")
+		impReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+		impW := httptest.NewRecorder()
+		r.ServeHTTP(impW, impReq)
+		if impW.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad targetWebhook %q, got %d %s", bad, impW.Code, impW.Body.String())
+		}
+	}
+
+	// Cross-tenant query smuggling in sourcePath must be rejected with 403 for tenant admin
+	smuggleBody, _ := json.Marshal(map[string]any{
+		"format":     "csv",
+		"sourcePath": "/api/catalog/skus?tenantId=20",
+	})
+	smuggleReq := httptest.NewRequest(http.MethodPost, "/api/io/exports", bytes.NewReader(smuggleBody))
+	smuggleReq.Header.Set("Content-Type", "application/json")
+	smuggleReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	smuggleW := httptest.NewRecorder()
+	r.ServeHTTP(smuggleW, smuggleReq)
+	if smuggleW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant sourcePath query, got %d %s", smuggleW.Code, smuggleW.Body.String())
+	}
+
+	// 2. Verify io_tasks NEVER persists plaintext user_token in DB
+	validExpBody, _ := json.Marshal(map[string]any{
+		"format": "csv",
+		"rows":   []map[string]any{{"name": "ZeroTokenUser"}},
+	})
+	validExpReq := httptest.NewRequest(http.MethodPost, "/api/io/exports", bytes.NewReader(validExpBody))
+	validExpReq.Header.Set("Content-Type", "application/json")
+	validExpReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	validExpW := httptest.NewRecorder()
+	r.ServeHTTP(validExpW, validExpReq)
+	if validExpW.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on inline export, got %d %s", validExpW.Code, validExpW.Body.String())
+	}
+	var accepted struct {
+		TaskID int64 `json:"taskId"`
+	}
+	_ = json.Unmarshal(validExpW.Body.Bytes(), &accepted)
+	_ = waitForTaskTerminal(t, r, tenant10AdminJWT, accepted.TaskID)
+
+	var persistedToken string
+	if err := db.Model(&IOTask{}).Where("id = ?", accepted.TaskID).Pluck("user_token", &persistedToken).Error; err != nil {
+		t.Fatal(err)
+	}
+	if persistedToken != "" {
+		t.Fatalf("expected empty user_token in io_tasks DB row, got %q", persistedToken)
+	}
+
+	// 3. Superadmin creates global profile (tenant_id=0); Tenant 10 admin cannot overwrite or delete it (403)
+	globalProfBody, _ := json.Marshal(map[string]any{
+		"tenantId": 0,
+		"name":     "全局 ERP 导入模板",
+		"columns":  []ColumnSpec{{Key: "sku", Header: "SKU", Required: true, Type: "string"}},
+	})
+	globalPutReq := httptest.NewRequest(http.MethodPut, "/api/io/admin/profiles/global_erp", bytes.NewReader(globalProfBody))
+	globalPutReq.Header.Set("Content-Type", "application/json")
+	globalPutReq.Header.Set("Authorization", "Bearer "+superAdminJWT)
+	globalPutW := httptest.NewRecorder()
+	r.ServeHTTP(globalPutW, globalPutReq)
+	if globalPutW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on superadmin global profile upsert, got %d %s", globalPutW.Code, globalPutW.Body.String())
+	}
+
+	// Tenant 10 admin attempts to mutate tenantId=0 or tenantId=20 -> 403
+	for _, forbiddenTid := range []int{0, 20} {
+		hijackBody, _ := json.Marshal(map[string]any{
+			"tenantId": forbiddenTid,
+			"name":     "篡改模板",
+			"columns":  []ColumnSpec{{Key: "sku", Header: "SKU", Required: true, Type: "string"}},
+		})
+		hijackReq := httptest.NewRequest(http.MethodPut, "/api/io/admin/profiles/global_erp", bytes.NewReader(hijackBody))
+		hijackReq.Header.Set("Content-Type", "application/json")
+		hijackReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+		hijackW := httptest.NewRecorder()
+		r.ServeHTTP(hijackW, hijackReq)
+		if hijackW.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when tenant admin mutates tenantId=%d profile, got %d %s", forbiddenTid, hijackW.Code, hijackW.Body.String())
+		}
+	}
+
+	// Tenant 10 admin attempts to delete global_erp -> 403
+	delGlobalReq := httptest.NewRequest(http.MethodDelete, "/api/io/admin/profiles/global_erp", nil)
+	delGlobalReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	delGlobalW := httptest.NewRecorder()
+	r.ServeHTTP(delGlobalW, delGlobalReq)
+	if delGlobalW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant admin deletes global profile, got %d %s", delGlobalW.Code, delGlobalW.Body.String())
+	}
+
+	// Tenant 10 & Tenant 20 can each maintain independent same-code custom_crm profiles without collision
+	t10ProfBody, _ := json.Marshal(map[string]any{
+		"name":    "租户10专属CRM",
+		"columns": []ColumnSpec{{Key: "t10Field", Header: "T10", Required: true, Type: "string"}},
+	})
+	t10PutReq := httptest.NewRequest(http.MethodPut, "/api/io/admin/profiles/custom_crm", bytes.NewReader(t10ProfBody))
+	t10PutReq.Header.Set("Content-Type", "application/json")
+	t10PutReq.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	t10PutW := httptest.NewRecorder()
+	r.ServeHTTP(t10PutW, t10PutReq)
+	if t10PutW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on tenant 10 custom_crm upsert, got %d %s", t10PutW.Code, t10PutW.Body.String())
+	}
+
+	t20ProfBody, _ := json.Marshal(map[string]any{
+		"name":    "租户20专属CRM",
+		"columns": []ColumnSpec{{Key: "t20Field", Header: "T20", Required: true, Type: "string"}},
+	})
+	t20PutReq := httptest.NewRequest(http.MethodPut, "/api/io/admin/profiles/custom_crm", bytes.NewReader(t20ProfBody))
+	t20PutReq.Header.Set("Content-Type", "application/json")
+	t20PutReq.Header.Set("Authorization", "Bearer "+tenant20AdminJWT)
+	t20PutW := httptest.NewRecorder()
+	r.ServeHTTP(t20PutW, t20PutReq)
+	if t20PutW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on tenant 20 custom_crm upsert, got %d %s", t20PutW.Code, t20PutW.Body.String())
+	}
+
+	listT10Req := httptest.NewRequest(http.MethodGet, "/api/io/profiles", nil)
+	listT10Req.Header.Set("Authorization", "Bearer "+tenant10AdminJWT)
+	listT10W := httptest.NewRecorder()
+	r.ServeHTTP(listT10W, listT10Req)
+	if !strings.Contains(listT10W.Body.String(), "租户10专属CRM") || strings.Contains(listT10W.Body.String(), "租户20专属CRM") {
+		t.Fatalf("tenant 10 profile isolation broken: %s", listT10W.Body.String())
+	}
+}
+

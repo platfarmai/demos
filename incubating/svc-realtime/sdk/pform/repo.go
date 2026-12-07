@@ -144,12 +144,15 @@ func (r *Repo[T]) Exists(ctx context.Context, query any, args ...any) (bool, err
 }
 
 // Paginate executes a count query + offset/limit fetch and returns Page[T].
+// perPage defaults to 20 when <= 0 and is capped at 500 when > 500.
 func (r *Repo[T]) Paginate(ctx context.Context, page, perPage int, scopes ...func(*gorm.DB) *gorm.DB) (*Page[T], error) {
 	if page < 1 {
 		page = 1
 	}
-	if perPage < 1 {
-		perPage = 15
+	if perPage <= 0 {
+		perPage = 20
+	} else if perPage > 500 {
+		perPage = 500
 	}
 
 	base := r.Query(ctx).Scopes(scopes...).Session(&gorm.Session{})

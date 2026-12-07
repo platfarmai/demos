@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -158,11 +159,99 @@ func IsInertia(c *gin.Context) bool {
 	return strings.EqualFold(strings.TrimSpace(c.GetHeader(HeaderInertia)), "true")
 }
 
-// Middleware enforces Inertia Vary headers, GET asset version checks, and 303 redirect status codes
-// after PUT / PATCH / DELETE mutations.
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasPFAccessCookie(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	ck, err := r.Cookie("pf_access")
+	return err == nil && ck != nil && strings.TrimSpace(ck.Value) != ""
+}
+
+func originMatchesHost(originURL *url.URL, candidateHost string) bool {
+	candidateHost = strings.TrimSpace(candidateHost)
+	if comma := strings.IndexByte(candidateHost, ','); comma >= 0 {
+		candidateHost = strings.TrimSpace(candidateHost[:comma])
+	}
+	if originURL == nil || originURL.Host == "" || candidateHost == "" {
+		return false
+	}
+	if strings.EqualFold(originURL.Host, candidateHost) {
+		return true
+	}
+	// Normalize explicit default port (:80 for http, :443 for https) when comparing hostnames.
+	candU, err := url.Parse(originURL.Scheme + "://" + candidateHost)
+	if err != nil || candU.Host == "" {
+		return false
+	}
+	origPort := originURL.Port()
+	if origPort == "" {
+		if strings.EqualFold(originURL.Scheme, "https") {
+			origPort = "443"
+		} else {
+			origPort = "80"
+		}
+	}
+	candPort := candU.Port()
+	if candPort == "" {
+		if strings.EqualFold(originURL.Scheme, "https") {
+			candPort = "443"
+		} else {
+			candPort = "80"
+		}
+	}
+	return strings.EqualFold(originURL.Hostname(), candU.Hostname()) && origPort == candPort
+}
+
+func checkCookieCSRF(c *gin.Context) bool {
+	if !isMutatingMethod(c.Request.Method) {
+		return true
+	}
+	if strings.TrimSpace(c.GetHeader("Authorization")) != "" {
+		return true
+	}
+	if !hasPFAccessCookie(c.Request) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	if origin := strings.TrimSpace(c.GetHeader("Origin")); origin != "" {
+		ou, err := url.Parse(origin)
+		if err != nil || ou.Host == "" {
+			return false
+		}
+		matched := originMatchesHost(ou, c.Request.Host)
+		if !matched {
+			if xfh := strings.TrimSpace(c.GetHeader("X-Forwarded-Host")); xfh != "" {
+				matched = originMatchesHost(ou, xfh)
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// Middleware enforces Inertia Vary headers, cookie-auth CSRF protection on mutating requests,
+// GET asset version checks, and 303 redirect status codes after PUT / PATCH / DELETE mutations.
 func (e *Engine) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Vary", HeaderInertia)
+
+		if !checkCookieCSRF(c) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "csrf: cross-origin cookie mutation blocked"})
+			return
+		}
 
 		if IsInertia(c) && c.Request.Method == http.MethodGet {
 			clientVer := strings.TrimSpace(c.GetHeader(HeaderVersion))
@@ -455,7 +544,7 @@ func requestFullURL(c *gin.Context) string {
 }
 
 func (e *Engine) conflictReload(c *gin.Context) {
-	c.Header(HeaderLocation, requestFullURL(c))
+	c.Header(HeaderLocation, requestRelativeURL(c))
 	c.Header("Vary", HeaderInertia)
 	c.AbortWithStatus(http.StatusConflict)
 }
@@ -469,6 +558,15 @@ func (e *Engine) Redirect(c *gin.Context, targetURL string) {
 // or 302 Found for standard browser visits.
 func (e *Engine) Location(c *gin.Context, targetURL string) {
 	Location(c, targetURL)
+}
+
+// ConsoleGroup mounts static Vite assets (BasePath + "/assets/*filepath") and
+// returns a *gin.RouterGroup rooted at BasePath with e.Middleware() attached.
+// Use this when an admin console exposes multiple Inertia GET/POST routes under
+// BasePath (e.g. /sites/:id, /orders/:orderNo).
+func (e *Engine) ConsoleGroup(r *gin.Engine) *gin.RouterGroup {
+	e.MountStatic(r)
+	return r.Group(e.cfg.BasePath, e.Middleware())
 }
 
 // MountConsole is a convenience helper that wires static Vite asset serving (BasePath + "/assets/*filepath")

@@ -1,0 +1,102 @@
+# svc-edge — 零 VPN 应用层异地边缘算力连接器与安全中继中心 (Konnectivity / Hybrid Connection 模式)
+# 核心架构与合规边界：
+#   1. 零三层 VPN (TUN/TAP)、零 UDP/STUN 打洞扫描、零容器特权 (免 privileged / NET_ADMIN)；
+#   2. 单向标准 443 出站 RFC 6455 WebSocket 反向多路复用隧道 (/api/edge/public/tunnel)，基于 SHA-256 哈希令牌认证；
+#   3. 零内网横向渗透风险：Edge Agent 仅转发显式绑定的本地具名服务 (--expose ollama=http://127.0.0.1:11434) 且与云端 allowed_capabilities 取交集；
+#   4. 平台凭据剥离保护：云端向边缘分发请求前自动剥离 Authorization / Cookie / X-PF-* 等敏感平台头，按最低 RTT 负载均衡并记录全量审计流水。
+manifest: v1
+id: svc-edge
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/edge
+  strip_path: false
+  public_routes:
+    - GET /public/tunnel
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  calls:
+    - svc-audit:write
+  optional_calls:
+    - svc-realtime:publish
+    - svc-config:read
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 签发/吊销边缘节点令牌与管理算力路由池 }
+    - { name: operator, desc: 查看节点在线健康度与调用已授权边缘能力 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: edge.read, desc: 查询边缘算力节点与在线状态 }
+    - { name: edge.invoke, desc: 通过安全反向连接调用边缘授权服务 }
+    - { name: edge.admin, desc: 签发与吊销边缘节点准入令牌 }
+
+open_api:
+  - { route: "GET /api/edge/nodes", scope: edge.read }
+  - { route: "POST /api/edge/pool/*/invoke", scope: edge.invoke }
+
+mcp_tools:
+  - name: edge.list_nodes
+    desc: 查询当前租户下的异地边缘算力节点列表、实时在线状态、RTT 延迟与已授权能力交集
+    route: GET /api/edge/nodes
+    scope: edge.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        onlineOnly: { type: boolean, description: "是否仅过滤当前在线节点" }
+        capability: { type: string, description: "按已就绪边缘能力名称过滤（如 ollama、vllm、vision）" }
+  - name: edge.invoke_capability
+    desc: 通过单向加密反向 WebSocket 隧道按最低 RTT 路由调用当前租户已授权的边缘算力服务（外部边缘执行，强制触发 svc-mesh 人工审批闸门）
+    route: POST /api/edge/pool/:capability/invoke
+    scope: edge.invoke
+    approval_required: true
+    input_schema:
+      type: object
+      required: [capability]
+      properties:
+        capability: { type: string, description: "边缘能力池名称（如 ollama、vllm、vision）" }
+        method: { type: string, enum: [GET, POST, PUT, PATCH, DELETE], description: "转发 HTTP 方法（默认 POST）" }
+        path: { type: string, description: "目标边缘服务子路径（如 /v1/models 或 /api/generate）" }
+        query: { type: string, description: "可选 URL 查询参数串" }
+        headers: { type: object, description: "可选业务请求头（平台 JWT 会被强制剥离）" }
+        body: { type: object, description: "可选 JSON 请求体" }
+        timeoutMs: { type: integer, description: "超时时间毫秒（默认 30000）" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "异地边缘算力连接器"
+
+runtime:
+  port: 8080
+  health: /healthz
+  env:
+    - EDGE_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+
+data:
+  database: pf_svc_edge
+
+test:
+  command: /contract-test

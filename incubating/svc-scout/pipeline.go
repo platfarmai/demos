@@ -126,7 +126,8 @@ func (e *ScoutEngine) RunSource(oboCtx, tctx context.Context, src *ScoutSource) 
 	src.LastRunAt = &now
 
 	if e.pfc != nil {
-		_ = e.pfc.RealtimePush(oboCtx, pfclient.RealtimePushRequest{
+		rtCtx, rtCancel := context.WithTimeout(oboCtx, 3*time.Second)
+		_ = e.pfc.RealtimePush(rtCtx, pfclient.RealtimePushRequest{
 			TenantID: src.TenantID,
 			Topic:    "scout",
 			Event:    "scout.run.completed",
@@ -143,6 +144,7 @@ func (e *ScoutEngine) RunSource(oboCtx, tctx context.Context, src *ScoutSource) 
 				"archivedImages":  res.ArchivedImages,
 			},
 		})
+		rtCancel()
 	}
 
 	return res, nil
@@ -912,10 +914,11 @@ func (e *ScoutEngine) persistAndSinkItem(
 	}
 	hydrateItem(item)
 
-	// Ecosystem Sink 1: Auto-ingest Clean Markdown into svc-rag Collection
+	// Ecosystem Sink 1: Auto-ingest Clean Markdown into svc-rag Collection (optional sibling, 3s short timeout)
 	if ragCollectionID > 0 && e.pfc != nil && strings.TrimSpace(item.Markdown) != "" {
+		ragCtx, ragCancel := context.WithTimeout(oboCtx, 3*time.Second)
 		ragErr := e.pfc.DoJSON(
-			oboCtx,
+			ragCtx,
 			http.MethodPost,
 			fmt.Sprintf("/api/rag/collections/%d/documents", ragCollectionID),
 			map[string]any{
@@ -925,16 +928,18 @@ func (e *ScoutEngine) persistAndSinkItem(
 			},
 			nil,
 		)
+		ragCancel()
 		if ragErr == nil {
 			item.RagSynced = true
 			_ = itemRepo.Updates(tctx, item.ID, map[string]any{"rag_synced": true})
 		}
 	}
 
-	// Ecosystem Sink 2: Dispatch primary image to svc-io /api/io/fetch-url
+	// Ecosystem Sink 2: Dispatch primary image to svc-io /api/io/fetch-url (optional sibling, 3s short timeout)
 	if archiveImages && len(item.Images) > 0 && e.pfc != nil {
+		ioCtx, ioCancel := context.WithTimeout(oboCtx, 3*time.Second)
 		_ = e.pfc.DoJSON(
-			oboCtx,
+			ioCtx,
 			http.MethodPost,
 			"/api/io/fetch-url",
 			map[string]any{
@@ -943,6 +948,7 @@ func (e *ScoutEngine) persistAndSinkItem(
 			},
 			nil,
 		)
+		ioCancel()
 	}
 
 	return item, true, nil

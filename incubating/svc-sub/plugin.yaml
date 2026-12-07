@@ -31,8 +31,9 @@ permissions:
     - svc-billing:read
     - svc-billing:topup
     - svc-billing:charge
-    - svc-pay:write
     - svc-audit:write
+  optional_calls:
+    - svc-pay:pay.order.write
     - svc-realtime:publish
 
 limits:
@@ -75,6 +76,7 @@ runtime:
     - SUB_DATABASE_URL
     - DATABASE_URL
     - SUB_WEBHOOK_SECRET
+    - PAY_WEBHOOK_SECRET
     - GATEWAY_URL
     - PF_CLIENT_ID
     - PF_CLIENT_SECRET

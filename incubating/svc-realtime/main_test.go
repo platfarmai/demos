@@ -50,6 +50,7 @@ func newJWTTestHarness(t *testing.T) *jwtTestHarness {
 	}
 	t.Setenv("JWT_PUBLIC_KEY_FILE", pubPath)
 	t.Setenv("PF_ACCEPT_SERVICE_TOKENS", "*")
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
 	pfauth.Load()
 	return &jwtTestHarness{priv: priv}
 }
@@ -249,7 +250,7 @@ func TestSSELiveDeliveryCrossTenantIsolationAndLastEventIDReplay(t *testing.T) {
 
 	tenantATok := jh.mintAccess(t, 10, 101, "tenantA-user", "member")
 	tenantBTok := jh.mintAccess(t, 20, 202, "tenantB-user", "member")
-	adminTok := jh.mintAccess(t, 10, 1, "admin", "admin")
+	adminTok := jh.mintAccess(t, 0, 1, "superadmin", "admin")
 
 	httpClient := &http.Client{}
 
@@ -651,5 +652,144 @@ func TestRedisBusMultiReplicaFanoutWithoutOriginDuplicate(t *testing.T) {
 	case dup := <-subNode1.Ch:
 		t.Fatalf("origin node double-delivered event from Redis loopback: %+v", dup)
 	default:
+	}
+}
+
+func TestRealtimeSecurityTenantIsolationWSPublishOriginAndSSRF(t *testing.T) {
+	jh := newJWTTestHarness(t)
+	_, r := openTestGateway(t)
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	t1AdminTok := jh.mintAccess(t, 10, 1, "t1admin", "admin")
+	superTok := jh.mintAccess(t, 0, 1, "root", "admin")
+	userTok := jh.mintAccess(t, 10, 42, "enduser", "user")
+
+	doJSON := func(method, path, tok string, body any) *http.Response {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Tenant admin (tenantId=10) CANNOT publish, query presence/history, kick, or upsert global tenantId=0 routes across tenants!
+	for _, resp := range []*http.Response{
+		doJSON(http.MethodPost, "/api/realtime/publish", t1AdminTok, map[string]any{"tenantId": 20, "event": "x", "data": map[string]any{}}),
+		doJSON(http.MethodGet, "/api/realtime/presence?tenantId=20", t1AdminTok, nil),
+		doJSON(http.MethodGet, "/api/realtime/history?tenantId=20", t1AdminTok, nil),
+		doJSON(http.MethodGet, "/api/realtime/history?tenantId=all", t1AdminTok, nil),
+		doJSON(http.MethodPost, "/api/realtime/kick", t1AdminTok, map[string]any{"tenantId": 20, "userId": 1}),
+		doJSON(http.MethodPost, "/api/realtime/routes", t1AdminTok, map[string]any{"tenantId": 0, "eventPattern": "sys.*", "targetUrl": "https://api.example.com/rpc"}),
+	} {
+		code := resp.StatusCode
+		resp.Body.Close()
+		if code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden on cross-tenant / global operation by tenant admin, got %d", code)
+		}
+	}
+	// Superadmin CAN create global route and relative /api/... gateway route
+	okResp := doJSON(http.MethodPost, "/api/realtime/routes", superTok, map[string]any{
+		"tenantId":     0,
+		"eventPattern": "sys.*",
+		"targetUrl":    "/api/demo/rpc",
+	})
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for superadmin relative /api/... global route, got %d", okResp.StatusCode)
+	}
+
+	// 2. SSRF guard on POST /api/realtime/routes when PFNET_ALLOW_LOCAL_TEST=0
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "0")
+	for _, badURL := range []string{"http://auth:8080/internal/keys", "http://169.254.169.254/latest/meta-data", "http://127.0.0.1:8080/echo"} {
+		sr := doJSON(http.MethodPost, "/api/realtime/routes", superTok, map[string]any{
+			"tenantId":     10,
+			"eventPattern": "evil.*",
+			"targetUrl":    badURL,
+		})
+		code := sr.StatusCode
+		sr.Body.Close()
+		if code != http.StatusBadRequest {
+			t.Fatalf("expected 400 SSRF block for route targetUrl=%q, got %d", badURL, code)
+		}
+	}
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "1")
+
+	// 3. Cookie-authenticated WebSocket upgrade MUST check Origin header
+	dialCookieWS := func(originHeader string) int {
+		conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		origLine := ""
+		if originHeader != "" {
+			origLine = "Origin: " + originHeader + "\r\n"
+		}
+		rawReq := fmt.Sprintf(
+			"GET /api/realtime/ws HTTP/1.1\r\n"+
+				"Host: %s\r\n"+
+				"Upgrade: websocket\r\n"+
+				"Connection: Upgrade\r\n"+
+				"Sec-WebSocket-Version: 13\r\n"+
+				"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"+
+				"%s"+
+				"Cookie: pf_access=%s\r\n\r\n",
+			ts.Listener.Addr().String(), origLine, userTok,
+		)
+		_, _ = io.WriteString(conn, rawReq)
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode
+	}
+	if code := dialCookieWS("https://evil.attacker.com"); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin cookie WS upgrade, got %d", code)
+	}
+	if code := dialCookieWS(""); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing Origin on cookie WS upgrade, got %d", code)
+	}
+	if code := dialCookieWS("http://" + ts.Listener.Addr().String()); code != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 for same-origin cookie WS upgrade, got %d", code)
+	}
+
+	// 4. Unprivileged WS client frame cannot publish to arbitrary tenant topics; allowed on client.* with forced sender/userId
+	conn, br := dialRawWS(t, ts.Listener.Addr().String(), "/api/realtime/ws?topics=client.cursor", userTok)
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+
+	_ = writeMaskedClientWSFrame(conn, wsOpcodeText, []byte(`{"op":"publish","ackId":"p-bad","topic":"orders","event":"order.paid","data":{"amount":9999}}`))
+	_, badAck, err := readServerWSFrame(br)
+	if err != nil || !strings.Contains(string(badAck), `"ok":false`) {
+		t.Fatalf("expected unprivileged client publish to 'orders' to fail, got %s (err=%v)", string(badAck), err)
+	}
+
+	_ = writeMaskedClientWSFrame(conn, wsOpcodeText, []byte(`{"op":"publish","ackId":"p-ok","topic":"client.cursor","event":"cursor.move","data":{"userId":1,"sender":"spoofed-admin","x":50}}`))
+	var gotBroadcast OutboundEvent
+	for i := 0; i < 2; i++ {
+		_, rawF, fErr := readServerWSFrame(br)
+		if fErr != nil {
+			t.Fatal(fErr)
+		}
+		var cand OutboundEvent
+		if json.Unmarshal(rawF, &cand) == nil && cand.Event == "cursor.move" {
+			gotBroadcast = cand
+		}
+	}
+	if gotBroadcast.Sender != "enduser" || strings.Contains(string(gotBroadcast.Data), "spoofed-admin") || !strings.Contains(string(gotBroadcast.Data), `"userId":42`) {
+		t.Fatalf("expected forced verified userId=42 and sender=enduser, got %+v data=%s", gotBroadcast, string(gotBroadcast.Data))
 	}
 }

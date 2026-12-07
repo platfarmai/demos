@@ -138,7 +138,7 @@ func canOverrideTenant(claims *pfauth.Claims) bool {
 	if claims == nil {
 		return false
 	}
-	return claims.Role == "admin" || claims.TokenType == "service"
+	return claims.IsSuperAdmin() || (claims.TokenType == "service" && claims.CallerSvc == "")
 }
 
 func resolveTenantID(c *gin.Context, claims *pfauth.Claims, bodyTenantID int) int {
@@ -201,10 +201,10 @@ func requireAdmin(c *gin.Context) (*pfauth.Claims, bool) {
 	return claims, true
 }
 
-func listHydratedApprovals(db *gorm.DB, tenantID int, isAdmin bool, statusFilter string) ([]MeshApproval, error) {
+func listHydratedApprovals(db *gorm.DB, tenantID int, crossTenantAll bool, statusFilter string) ([]MeshApproval, error) {
 	var rows []MeshApproval
 	q := db.Order("CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC").Limit(100)
-	if !isAdmin {
+	if !crossTenantAll {
 		q = q.Where("tenant_id = ?", tenantID)
 	}
 	if st := strings.TrimSpace(statusFilter); st != "" {
@@ -219,10 +219,10 @@ func listHydratedApprovals(db *gorm.DB, tenantID int, isAdmin bool, statusFilter
 	return rows, nil
 }
 
-func listHydratedRuns(db *gorm.DB, tenantID int, isAdmin bool) ([]MeshRun, error) {
+func listHydratedRuns(db *gorm.DB, tenantID int, crossTenantAll bool) ([]MeshRun, error) {
 	var rows []MeshRun
 	q := db.Order("created_at DESC").Limit(80)
-	if !isAdmin {
+	if !crossTenantAll {
 		q = q.Where("tenant_id = ?", tenantID)
 	}
 	if err := q.Find(&rows).Error; err != nil {
@@ -366,6 +366,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		out, err := executeMeshTask(requestContextWithTrace(c), db, pfc, ExecuteTaskInput{
 			TenantID:      tenantID,
 			UserID:        claims.UserId,
+			RequesterRole: claims.Role,
 			Actor:         actorLabel(claims),
 			RawUserToken:  extractRawUserToken(c, claims),
 			AgentID:       in.AgentID,
@@ -414,6 +415,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		out, err := executeMeshTask(requestContextWithTrace(c), db, pfc, ExecuteTaskInput{
 			TenantID:      tenantID,
 			UserID:        claims.UserId,
+			RequesterRole: claims.Role,
 			Actor:         actorLabel(claims),
 			RawUserToken:  extractRawUserToken(c, claims),
 			AgentID:       agentID,
@@ -468,7 +470,8 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			return
 		}
 		tenantID := resolveTenantID(c, claims, 0)
-		rows, lErr := listHydratedApprovals(db, tenantID, claims.Role == "admin", c.Query("status"))
+		crossTenantAll := canOverrideTenant(claims) && strings.TrimSpace(c.Query("tenantId")) == ""
+		rows, lErr := listHydratedApprovals(db, tenantID, crossTenantAll, c.Query("status"))
 		if lErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": lErr.Error()})
 			return
@@ -500,6 +503,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			db,
 			pfc,
 			approvalID,
+			claims,
 			actorLabel(claims),
 			extractRawUserToken(c, claims),
 			in.Decision,
@@ -509,6 +513,8 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			switch {
 			case errors.Is(dErr, errApprovalNotFound):
 				c.JSON(http.StatusNotFound, gin.H{"error": dErr.Error()})
+			case errors.Is(dErr, errApprovalForbidden):
+				c.JSON(http.StatusForbidden, gin.H{"error": dErr.Error()})
 			case errors.Is(dErr, errApprovalProcessed):
 				c.JSON(http.StatusConflict, gin.H{"error": dErr.Error()})
 			default:
@@ -533,7 +539,8 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			return
 		}
 		tenantID := resolveTenantID(c, claims, 0)
-		rows, lErr := listHydratedRuns(db, tenantID, claims.Role == "admin")
+		crossTenantAll := canOverrideTenant(claims) && strings.TrimSpace(c.Query("tenantId")) == ""
+		rows, lErr := listHydratedRuns(db, tenantID, crossTenantAll)
 		if lErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": lErr.Error()})
 			return
@@ -604,10 +611,29 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 			if in.Enabled != nil {
 				enabled = *in.Enabled
 			}
+			if ep := strings.TrimSpace(in.EndpointURL); ep != "" {
+				if err := validateCustomToolTarget(ep); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid endpointUrl: " + err.Error()})
+					return
+				}
+			}
+
+			rowTenantID := effectiveTenantID(claims)
+			if canOverrideTenant(claims) {
+				rowTenantID = in.TenantID
+				if q := strings.TrimSpace(c.Query("tenantId")); q != "" && rowTenantID == 0 {
+					if v, qErr := strconv.Atoi(q); qErr == nil && v >= 0 {
+						rowTenantID = v
+					}
+				}
+			} else if in.TenantID > 0 && in.TenantID != rowTenantID {
+				c.JSON(http.StatusForbidden, gin.H{"error": "cannot modify another tenant's agent"})
+				return
+			}
 
 			row := MeshAgent{
 				ID:            agentID,
-				TenantID:      in.TenantID,
+				TenantID:      rowTenantID,
 				Name:          name,
 				Description:   strings.TrimSpace(in.Description),
 				Engine:        engine,
@@ -621,13 +647,16 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				Enabled:       enabled,
 				UpdatedAt:     time.Now().UTC(),
 			}
-			if err := db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error; err != nil {
+			if err := db.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "id"}},
+				UpdateAll: true,
+			}).Create(&row).Error; err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
 			if pfc != nil {
 				_ = pfc.AuditRecord(requestContextWithTrace(c), pfclient.AuditEvent{
-					TenantID: effectiveTenantID(claims),
+					TenantID: rowTenantID,
 					Service:  "svc-mesh",
 					Actor:    actorLabel(claims),
 					Action:   "mesh.agent.upsert",
@@ -639,17 +668,43 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 
 		adminAPI.DELETE("/agents/:id", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
 			agentID := strings.ToLower(strings.TrimSpace(c.Param("id")))
-			if agentID == "supervisor" {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "平台总控路由智能体 supervisor 不可删除，如需调整请直接编辑策略"})
+			if canOverrideTenant(claims) {
+				delTID := 0
+				if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
+					if v, qErr := strconv.Atoi(q); qErr == nil && v >= 0 {
+						delTID = v
+					}
+				}
+				if delTID == 0 && agentID == "supervisor" {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "平台总控路由智能体 supervisor 不可删除，如需调整请直接编辑策略"})
+					return
+				}
+				if err := db.Where("tenant_id = ? AND id = ?", delTID, agentID).Delete(&MeshAgent{}).Error; err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"ok": true})
 				return
 			}
-			if err := db.Where("id = ?", agentID).Delete(&MeshAgent{}).Error; err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+
+			ownTID := effectiveTenantID(claims)
+			res := db.Where("tenant_id = ? AND id = ?", ownTID, agentID).Delete(&MeshAgent{})
+			if res.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
 				return
+			}
+			if res.RowsAffected == 0 {
+				var globalCount int64
+				_ = db.Model(&MeshAgent{}).Where("tenant_id = 0 AND id = ?", agentID).Count(&globalCount).Error
+				if globalCount > 0 {
+					c.JSON(http.StatusForbidden, gin.H{"error": "tenant admin cannot delete global built-in agent"})
+					return
+				}
 			}
 			c.JSON(http.StatusOK, gin.H{"ok": true})
 		})
@@ -681,8 +736,8 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				return
 			}
 			targetPath := strings.TrimSpace(in.Path)
-			if targetPath == "" || (!strings.HasPrefix(targetPath, "/") && !strings.HasPrefix(targetPath, "http")) {
-				c.JSON(http.StatusBadRequest, gin.H{"error": "path must start with '/' or 'http'"})
+			if err := validateCustomToolTarget(targetPath); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tool path: " + err.Error()})
 				return
 			}
 			method := strings.ToUpper(strings.TrimSpace(in.Method))
@@ -711,9 +766,22 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				enabled = *in.Enabled
 			}
 
+			rowTenantID := effectiveTenantID(claims)
+			if canOverrideTenant(claims) {
+				rowTenantID = in.TenantID
+				if q := strings.TrimSpace(c.Query("tenantId")); q != "" && rowTenantID == 0 {
+					if v, qErr := strconv.Atoi(q); qErr == nil && v >= 0 {
+						rowTenantID = v
+					}
+				}
+			} else if in.TenantID > 0 && in.TenantID != rowTenantID {
+				c.JSON(http.StatusForbidden, gin.H{"error": "cannot modify another tenant's custom tool"})
+				return
+			}
+
 			row := MeshCustomTool{
 				Name:             toolName,
-				TenantID:         in.TenantID,
+				TenantID:         rowTenantID,
 				Service:          svc,
 				Description:      strings.TrimSpace(in.Description),
 				Method:           method,
@@ -724,13 +792,16 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				Enabled:          enabled,
 				CreatedAt:        time.Now().UTC(),
 			}
-			if err := db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error; err != nil {
+			if err := db.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "name"}},
+				UpdateAll: true,
+			}).Create(&row).Error; err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
 			if pfc != nil {
 				_ = pfc.AuditRecord(requestContextWithTrace(c), pfclient.AuditEvent{
-					TenantID: effectiveTenantID(claims),
+					TenantID: rowTenantID,
 					Service:  "svc-mesh",
 					Actor:    actorLabel(claims),
 					Action:   "mesh.tool.upsert",
@@ -742,13 +813,39 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 		})
 
 		adminAPI.DELETE("/tools/:name", func(c *gin.Context) {
-			if _, ok := requireAdmin(c); !ok {
+			claims, ok := requireAdmin(c)
+			if !ok {
 				return
 			}
 			toolName := strings.TrimSpace(c.Param("name"))
-			if err := db.Where("name = ?", toolName).Delete(&MeshCustomTool{}).Error; err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			if canOverrideTenant(claims) {
+				delTID := 0
+				if q := strings.TrimSpace(c.Query("tenantId")); q != "" {
+					if v, qErr := strconv.Atoi(q); qErr == nil && v >= 0 {
+						delTID = v
+					}
+				}
+				if err := db.Where("tenant_id = ? AND name = ?", delTID, toolName).Delete(&MeshCustomTool{}).Error; err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"ok": true})
 				return
+			}
+
+			ownTID := effectiveTenantID(claims)
+			res := db.Where("tenant_id = ? AND name = ?", ownTID, toolName).Delete(&MeshCustomTool{})
+			if res.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
+				return
+			}
+			if res.RowsAffected == 0 {
+				var globalCount int64
+				_ = db.Model(&MeshCustomTool{}).Where("tenant_id = 0 AND name = ?", toolName).Count(&globalCount).Error
+				if globalCount > 0 {
+					c.JSON(http.StatusForbidden, gin.H{"error": "tenant admin cannot delete global custom tool"})
+					return
+				}
 			}
 			c.JSON(http.StatusOK, gin.H{"ok": true})
 		})
@@ -758,6 +855,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 	inertia.MountConsole(r, func(c *gin.Context) {
 		claims, authErr := identity(c)
 		isAdmin := authErr == nil && claims != nil && claims.Role == "admin"
+		crossTenantAll := authErr == nil && claims != nil && canOverrideTenant(claims) && strings.TrimSpace(c.Query("tenantId")) == ""
 		tenantID := resolveTenantID(c, claims, 0)
 
 		inertia.Render(c, "Console/Index", pfinertia.Props{
@@ -771,13 +869,13 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client) *gin.Engine {
 				if authErr != nil || claims == nil {
 					return []MeshApproval{}, nil
 				}
-				return listHydratedApprovals(db, tenantID, isAdmin, "")
+				return listHydratedApprovals(db, tenantID, crossTenantAll, "")
 			}),
 			"runs": pfinertia.LazyOnVisit(func(_ *gin.Context) (any, error) {
 				if authErr != nil || claims == nil {
 					return []MeshRun{}, nil
 				}
-				return listHydratedRuns(db, tenantID, isAdmin)
+				return listHydratedRuns(db, tenantID, crossTenantAll)
 			}),
 		})
 	})

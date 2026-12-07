@@ -310,8 +310,9 @@ func TestNativeTCPNDJSONAndLengthPrefixedFraming(t *testing.T) {
 
 	upstream := startMockUpstreamRPC(t)
 	adminTok := jh.mintAccess(t, 22, 1, "admin", "admin")
+	superAdminTok := jh.mintAccess(t, 0, 1, "superadmin", "admin")
 	userTok := jh.mintAccess(t, 22, 301, "tcp-ndjson-user", "member")
-	createRouteViaHTTP(t, ts.URL, adminTok, 0, "order.*", upstream.URL)
+	createRouteViaHTTP(t, ts.URL, superAdminTok, 0, "order.*", upstream.URL)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

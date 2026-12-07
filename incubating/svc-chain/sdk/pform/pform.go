@@ -96,6 +96,27 @@ func extractPostgresSearchPath(dsn string) (schema string, bootstrapDSN string) 
 		u.RawQuery = q.Encode()
 		return sp, u.String()
 	}
+
+	// Keyword/value libpq DSN (e.g. "host=localhost user=platfarm dbname=pf search_path=svc_xxx")
+	if strings.Contains(lower, "search_path=") {
+		fields := strings.Fields(dsn)
+		kept := make([]string, 0, len(fields))
+		var foundSchema string
+		for _, tok := range fields {
+			if len(tok) >= len("search_path=") && strings.EqualFold(tok[:len("search_path=")], "search_path=") {
+				rawVal := strings.Trim(tok[len("search_path="):], `'"`)
+				if idx := strings.IndexByte(rawVal, ','); idx > 0 {
+					rawVal = strings.TrimSpace(rawVal[:idx])
+				}
+				foundSchema = strings.TrimSpace(rawVal)
+				continue
+			}
+			kept = append(kept, tok)
+		}
+		if foundSchema != "" && !strings.EqualFold(foundSchema, "public") && pgIdentRE.MatchString(foundSchema) {
+			return foundSchema, strings.Join(kept, " ")
+		}
+	}
 	return "", dsn
 }
 

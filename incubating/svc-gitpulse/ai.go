@@ -35,7 +35,7 @@ func newAIClient() *aiClient {
 		key:   os.Getenv("ANTHROPIC_API_KEY"),
 		base:  strings.TrimRight(base, "/"),
 		model: model,
-		hc:    &http.Client{Timeout: 120 * time.Second},
+		hc:    newProxyHTTPClient(120 * time.Second),
 	}
 }
 

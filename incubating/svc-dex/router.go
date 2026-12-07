@@ -9,13 +9,13 @@ import (
 	"io"
 	"math/big"
 	"net/http"
-	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/platfarmai/sdk/go/pfnet"
 	"gorm.io/gorm"
 )
 
@@ -164,16 +164,6 @@ func finalizeRouteAmounts(grossOut *big.Int, partnerFeeBps, slippageBps int) (fe
 	return feeAmt, netOut, minOut
 }
 
-func newProxyAwareHTTPClient(timeout time.Duration) *http.Client {
-	tr := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	if proxyRaw := strings.TrimSpace(os.Getenv("PF_OUTBOUND_PROXY")); proxyRaw != "" {
-		if pu, err := url.Parse(proxyRaw); err == nil && pu.Host != "" {
-			tr.Proxy = http.ProxyURL(pu)
-		}
-	}
-	return &http.Client{Timeout: timeout, Transport: tr}
-}
-
 func fetchExternalAggregatorQuote(
 	ctx context.Context,
 	chain string,
@@ -187,6 +177,9 @@ func fetchExternalAggregatorQuote(
 	if upstreamURL == "" {
 		return nil, nil
 	}
+	if err := pfnet.ValidateExternalURL(upstreamURL); err != nil {
+		return nil, fmt.Errorf("invalid DEX_UPSTREAM_QUOTE_URL: %w", err)
+	}
 	reqPayload, _ := json.Marshal(map[string]any{
 		"chain":       chain,
 		"chainId":     chainID,
@@ -195,7 +188,7 @@ func fetchExternalAggregatorQuote(
 		"amountIn":    amountIn.String(),
 		"slippageBps": slippageBps,
 	})
-	hc := newProxyAwareHTTPClient(4 * time.Second)
+	hc := pfnet.NewSafeExternalClient(4 * time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upstreamURL, bytes.NewReader(reqPayload))
 	if err != nil {
 		return nil, err

@@ -6,12 +6,15 @@ import (
 	"embed"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -43,8 +46,8 @@ var draining atomic.Bool
 // ── GORM Domain Models ──────────────────────────────────────────────
 
 type IOProfile struct {
+	TenantID         int          `gorm:"column:tenant_id;primaryKey" json:"tenantId"`
 	Code             string       `gorm:"column:code;primaryKey" json:"code"`
-	TenantID         int          `gorm:"column:tenant_id" json:"tenantId"`
 	Name             string       `gorm:"column:name" json:"name"`
 	ColumnsJSON      string       `gorm:"column:columns_json" json:"columnsJson"`
 	Columns          []ColumnSpec `gorm:"-" json:"columns"`
@@ -234,7 +237,7 @@ func seedDefaultProfiles(db *gorm.DB) error {
 
 	for _, p := range seeds {
 		if err := db.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "code"}},
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "code"}},
 			DoNothing: true,
 		}).Create(&p).Error; err != nil {
 			return err
@@ -276,6 +279,74 @@ func effectiveTenantID(claims *pfauth.Claims) int {
 		return claims.TenantId
 	}
 	return 1
+}
+
+// canOverrideTenant restricts cross-tenant and global (tenant_id=0) profile governance strictly
+// to cluster-wide Platform Superadmins (role=="admin" && tenantId==0) or non-OBO internal service tokens.
+func canOverrideTenant(claims *pfauth.Claims) bool {
+	if claims == nil {
+		return false
+	}
+	if claims.IsSuperAdmin() {
+		return true
+	}
+	return claims.TokenType == "service" && claims.CallerSvc == ""
+}
+
+func resolveTenantID(c *gin.Context, claims *pfauth.Claims) int {
+	if canOverrideTenant(claims) {
+		if raw := strings.TrimSpace(c.Query("tenantId")); raw != "" {
+			if tid, err := strconv.Atoi(raw); err == nil && tid > 0 {
+				return tid
+			}
+		}
+	}
+	return effectiveTenantID(claims)
+}
+
+// validateInternalGatewayAPIPath ensures sourcePath / targetWebhook is a relative internal gateway API route
+// starting with "/api/" and never an external URL, scheme-relative URL, path traversal, or /auth/internal route.
+func validateInternalGatewayAPIPath(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, "\r\n\t \\") {
+		return "", errors.New("gateway path contains illegal control or backslash characters")
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(s, "//") {
+		return "", errors.New("external or scheme-relative URLs are forbidden; must be a relative /api/* gateway path")
+	}
+	if strings.HasPrefix(lower, "/auth/internal") || !strings.HasPrefix(s, "/api/") {
+		return "", errors.New("gateway path must start with /api/")
+	}
+	if strings.Contains(s, "..") {
+		return "", errors.New("path traversal segments (..) are forbidden in gateway path")
+	}
+	u, err := url.ParseRequestURI(s)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return "", errors.New("invalid relative gateway API path")
+	}
+	cleaned := path.Clean(u.Path)
+	if !strings.HasPrefix(cleaned, "/api/") {
+		return "", errors.New("normalized gateway path must remain under /api/")
+	}
+	return s, nil
+}
+
+func rejectCrossTenantQueryInPath(rawPath string, claims *pfauth.Claims, tenantID int) error {
+	if rawPath == "" || canOverrideTenant(claims) {
+		return nil
+	}
+	u, err := url.ParseRequestURI(rawPath)
+	if err != nil {
+		return errors.New("invalid relative gateway API path")
+	}
+	if qTid := strings.TrimSpace(u.Query().Get("tenantId")); qTid != "" && qTid != strconv.Itoa(tenantID) {
+		return errors.New("cross-tenant tenantId query parameter is forbidden")
+	}
+	return nil
 }
 
 func actorName(claims *pfauth.Claims) string {
@@ -394,8 +465,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 			"userId":   claims.UserId,
 			"username": claims.Username,
 			"role":     claims.Role,
-			"tenantId": effectiveTenantID(claims),
+			"tenantId": resolveTenantID(c, claims),
 			"svc":      claims.Svc,
+			"capabilities": gin.H{
+				"realtime": pfc.IsCapabilityAvailable(c.Request.Context(), "/api/realtime"),
+			},
 		})
 	})
 
@@ -406,7 +480,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		if !ok {
 			return
 		}
-		profiles, lErr := listProfilesForTenant(c.Request.Context(), db, effectiveTenantID(claims))
+		profiles, lErr := listProfilesForTenant(c.Request.Context(), db, resolveTenantID(c, claims))
 		if lErr != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": lErr.Error()})
 			return
@@ -426,7 +500,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		}
 
 		var in struct {
-			TenantID         int          `json:"tenantId"`
+			TenantID         *int         `json:"tenantId"`
 			Name             string       `json:"name"`
 			Columns          []ColumnSpec `json:"columns"`
 			ColumnsJSON      string       `json:"columnsJson"`
@@ -436,6 +510,53 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid profile payload"})
+			return
+		}
+
+		var targetTenantID int
+		if canOverrideTenant(claims) {
+			if in.TenantID != nil {
+				if *in.TenantID < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+					return
+				}
+				targetTenantID = *in.TenantID
+			} else if qRaw := strings.TrimSpace(c.Query("tenantId")); qRaw != "" {
+				if qTid, qErr := strconv.Atoi(qRaw); qErr == nil && qTid >= 0 {
+					targetTenantID = qTid
+				}
+			} else {
+				targetTenantID = 0
+			}
+		} else {
+			ownTenantID := effectiveTenantID(claims)
+			if qRaw := strings.TrimSpace(c.Query("tenantId")); qRaw != "" && qRaw != strconv.Itoa(ownTenantID) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "tenant admin cannot mutate global or cross-tenant profiles"})
+				return
+			}
+			if in.TenantID != nil && *in.TenantID != ownTenantID {
+				c.JSON(http.StatusForbidden, gin.H{"error": "tenant admin cannot mutate global or cross-tenant profiles"})
+				return
+			}
+			targetTenantID = ownTenantID
+		}
+
+		importWebhook, wErr := validateInternalGatewayAPIPath(in.ImportWebhook)
+		if wErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid importWebhook: " + wErr.Error()})
+			return
+		}
+		exportSourcePath, sErr := validateInternalGatewayAPIPath(in.ExportSourcePath)
+		if sErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid exportSourcePath: " + sErr.Error()})
+			return
+		}
+		if err := rejectCrossTenantQueryInPath(importWebhook, claims, targetTenantID); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if err := rejectCrossTenantQueryInPath(exportSourcePath, claims, targetTenantID); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return
 		}
 
@@ -470,11 +591,11 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		}
 		prof := IOProfile{
 			Code:             code,
-			TenantID:         in.TenantID,
+			TenantID:         targetTenantID,
 			Name:             name,
 			ColumnsJSON:      string(colsBytes),
-			ImportWebhook:    strings.TrimSpace(in.ImportWebhook),
-			ExportSourcePath: strings.TrimSpace(in.ExportSourcePath),
+			ImportWebhook:    importWebhook,
+			ExportSourcePath: exportSourcePath,
 			BatchSize:        batchSize,
 			UpdatedAt:        time.Now().UTC(),
 		}
@@ -485,7 +606,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		hydrateProfile(&prof)
 
 		_ = pfc.AuditRecord(requestContextWithOBO(c, claims, ""), pfclient.AuditEvent{
-			TenantID: effectiveTenantID(claims),
+			TenantID: targetTenantID,
 			Service:  "svc-io",
 			Actor:    actorName(claims),
 			Action:   "io.profile.upsert",
@@ -496,7 +617,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 	})
 
 	r.DELETE(mount+"/admin/profiles/:code", func(c *gin.Context) {
-		_, ok := requireAdmin(c)
+		claims, ok := requireAdmin(c)
 		if !ok {
 			return
 		}
@@ -505,12 +626,48 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 			c.JSON(http.StatusBadRequest, gin.H{"error": "内置标准模板不可删除"})
 			return
 		}
-		res := db.WithContext(c.Request.Context()).Where("code = ?", code).Delete(&IOProfile{})
+		if canOverrideTenant(claims) {
+			q := db.WithContext(c.Request.Context()).Where("code = ?", code)
+			if qRaw := strings.TrimSpace(c.Query("tenantId")); qRaw != "" {
+				qTid, qErr := strconv.Atoi(qRaw)
+				if qErr != nil || qTid < 0 {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenantId"})
+					return
+				}
+				q = q.Where("tenant_id = ?", qTid)
+			} else {
+				q = q.Where("tenant_id = 0")
+			}
+			res := q.Delete(&IOProfile{})
+			if res.Error != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
+				return
+			}
+			if res.RowsAffected == 0 {
+				c.JSON(http.StatusNotFound, gin.H{"error": "profile not found"})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+			return
+		}
+
+		ownTenantID := effectiveTenantID(claims)
+		if qRaw := strings.TrimSpace(c.Query("tenantId")); qRaw != "" && qRaw != strconv.Itoa(ownTenantID) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "tenant admin cannot delete global or cross-tenant profiles"})
+			return
+		}
+		res := db.WithContext(c.Request.Context()).Where("tenant_id = ? AND code = ?", ownTenantID, code).Delete(&IOProfile{})
 		if res.Error != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
 			return
 		}
 		if res.RowsAffected == 0 {
+			var globalOrOther int64
+			_ = db.WithContext(c.Request.Context()).Model(&IOProfile{}).Where("tenant_id = 0 AND code = ?", code).Count(&globalOrOther)
+			if globalOrOther > 0 {
+				c.JSON(http.StatusForbidden, gin.H{"error": "tenant admin cannot delete global profile"})
+				return
+			}
 			c.JSON(http.StatusNotFound, gin.H{"error": "profile not found"})
 			return
 		}
@@ -586,6 +743,17 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 			return
 		}
 
+		tenantID := resolveTenantID(c, claims)
+		sourcePath, spErr := validateInternalGatewayAPIPath(in.SourcePath)
+		if spErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid sourcePath: " + spErr.Error()})
+			return
+		}
+		if err := rejectCrossTenantQueryInPath(sourcePath, claims, tenantID); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+
 		var inlineJSON string
 		if len(in.Columns) > 0 || len(in.MaskColumns) > 0 {
 			b, _ := json.Marshal(exportInlineEnvelope{
@@ -599,18 +767,17 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 			inlineJSON = string(b)
 		}
 
-		tenantID := effectiveTenantID(claims)
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		task := IOTask{
 			TenantID:          tenantID,
 			UserID:            claims.UserId,
 			Actor:             actorName(claims),
-			UserToken:         extractUserAccessToken(c, claims),
+			UserToken:         "",
 			Direction:         "export",
 			ProfileCode:       strings.TrimSpace(in.ProfileCode),
 			Format:            format,
 			Status:            "pending",
-			SourcePath:        strings.TrimSpace(in.SourcePath),
+			SourcePath:        sourcePath,
 			InlinePayloadJSON: inlineJSON,
 			ResultFilename:    sanitizeFilename(in.Filename),
 			CreatedAt:         time.Now().UTC(),
@@ -642,6 +809,17 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		}
 		if err := c.ShouldBindJSON(&in); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid import request payload"})
+			return
+		}
+
+		tenantID := resolveTenantID(c, claims)
+		targetWebhook, whErr := validateInternalGatewayAPIPath(in.TargetWebhook)
+		if whErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid targetWebhook: " + whErr.Error()})
+			return
+		}
+		if err := rejectCrossTenantQueryInPath(targetWebhook, claims, tenantID); err != nil {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 			return
 		}
 
@@ -690,19 +868,18 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 			format = "xlsx"
 		}
 
-		tenantID := effectiveTenantID(claims)
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		task := IOTask{
 			TenantID:          tenantID,
 			UserID:            claims.UserId,
 			Actor:             actorName(claims),
-			UserToken:         extractUserAccessToken(c, claims),
+			UserToken:         "",
 			Direction:         "import",
 			ProfileCode:       strings.TrimSpace(in.ProfileCode),
 			Format:            format,
 			Status:            "pending",
 			SourceFileID:      sourceFileID,
-			TargetWebhook:     strings.TrimSpace(in.TargetWebhook),
+			TargetWebhook:     targetWebhook,
 			InlinePayloadJSON: inlineJSON,
 			FallbackBlobB64:   fallbackBlobB64,
 			CreatedAt:         time.Now().UTC(),
@@ -756,13 +933,13 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		}
 
 		payloadBytes, _ := json.Marshal(archiveTaskPayload{FileIDs: cleanIDs})
-		tenantID := effectiveTenantID(claims)
+		tenantID := resolveTenantID(c, claims)
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		task := IOTask{
 			TenantID:          tenantID,
 			UserID:            claims.UserId,
 			Actor:             actorName(claims),
-			UserToken:         extractUserAccessToken(c, claims),
+			UserToken:         "",
 			Direction:         "archive_zip",
 			Format:            "zip",
 			Status:            "pending",
@@ -802,13 +979,13 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 			return
 		}
 
-		tenantID := effectiveTenantID(claims)
+		tenantID := resolveTenantID(c, claims)
 		tctx := pform.WithTenantID(c.Request.Context(), tenantID)
 		task := IOTask{
 			TenantID:       tenantID,
 			UserID:         claims.UserId,
 			Actor:          actorName(claims),
-			UserToken:      extractUserAccessToken(c, claims),
+			UserToken:      "",
 			Direction:      "fetch_url",
 			Format:         "bin",
 			Status:         "pending",
@@ -968,7 +1145,7 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		}
 
 		if fileID > 0 {
-			oboCtx := requestContextWithOBO(c, claims, task.UserToken)
+			oboCtx := requestContextWithOBO(c, claims, "")
 			ticket, pErr := pfc.FilePresignDownload(oboCtx, fileID)
 			if pErr == nil && ticket != nil && ticket.DownloadURL != "" {
 				if ticket.File.Filename != "" {
@@ -1049,9 +1226,12 @@ func newRouter(db *gorm.DB, pfc *pfclient.Client, workers ...*Worker) *gin.Engin
 		if !ok {
 			return
 		}
-		tenantID := effectiveTenantID(claims)
+		tenantID := resolveTenantID(c, claims)
 
 		inertia.Render(c, "Console/Index", pfinertia.Props{
+			"capabilities": gin.H{
+				"realtime": pfc.IsCapabilityAvailable(c.Request.Context(), "/api/realtime"),
+			},
 			"profiles": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
 				return listProfilesForTenant(ctx.Request.Context(), db, tenantID)
 			}),
@@ -1095,8 +1275,16 @@ func listProfilesForTenant(ctx context.Context, db *gorm.DB, tenantID int) ([]IO
 		Find(&list).Error; err != nil {
 		return nil, err
 	}
+	byCode := make(map[string]int, len(list))
+	dedup := make([]IOProfile, 0, len(list))
 	for i := range list {
 		hydrateProfile(&list[i])
+		if idx, exists := byCode[list[i].Code]; exists {
+			dedup[idx] = list[i]
+		} else {
+			byCode[list[i].Code] = len(dedup)
+			dedup = append(dedup, list[i])
+		}
 	}
-	return list, nil
+	return dedup, nil
 }

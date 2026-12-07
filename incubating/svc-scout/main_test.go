@@ -740,4 +740,66 @@ func TestSvcScoutEndToEnd(t *testing.T) {
 			t.Fatalf("expected 200 Inertia Console HTML page, got %d", rec.Code)
 		}
 	})
+
+	// ── (g) Cross-Tenant Override Guard & Standalone Optional Sink Degradation ──
+	t.Run("SuperAdminOverrideGuardAndOptionalSinkDegradation", func(t *testing.T) {
+		superAdminToken := mintAccessJWT(t, priv, 1, "root", "admin", 0)
+
+		// Tenant B admin (tenantId=202) CANNOT override ?tenantId=101 -> 403 Forbidden
+		code, denyItems := doJSONReq(t, router, http.MethodGet, "/api/scout/items?tenantId=101", tenantBToken, nil)
+		if code != http.StatusForbidden {
+			t.Fatalf("expected 403 when tenant admin overrides ?tenantId=101, got %d (%+v)", code, denyItems)
+		}
+		code, denySources := doJSONReq(t, router, http.MethodGet, "/api/scout/sources?tenantId=101", tenantBToken, nil)
+		if code != http.StatusForbidden {
+			t.Fatalf("expected 403 when tenant admin overrides sources ?tenantId=101, got %d (%+v)", code, denySources)
+		}
+
+		// Platform Superadmin (role="admin", tenantId=0) CAN inspect ?tenantId=101
+		code, superItems := doJSONReq(t, router, http.MethodGet, "/api/scout/items?tenantId=101", superAdminToken, nil)
+		if code != http.StatusOK || int(superItems["total"].(float64)) < 3 {
+			t.Fatalf("expected superadmin ?tenantId=101 to see Tenant A items, got %d (%+v)", code, superItems)
+		}
+
+		// Standalone cluster where optional svc-rag, svc-io, svc-realtime return Kong 404
+		standaloneGw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/auth/service-token":
+				_ = json.NewEncoder(w).Encode(map[string]any{"accessToken": "standalone-tok", "expiresIn": 3600})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/audit/events":
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "no Route matched with those values"})
+			}
+		}))
+		defer standaloneGw.Close()
+
+		standalonePfc := pfclient.New(pfclient.Config{
+			GatewayURL:   standaloneGw.URL,
+			AuthURL:      standaloneGw.URL,
+			ClientID:     "svc-scout",
+			ClientSecret: "scout-secret",
+		})
+		standaloneRouter := newRouter(db, standalonePfc)
+		tenantCToken := mintAccessJWT(t, priv, 30, "carol", "admin", 303)
+
+		code, meStandalone := doJSONReq(t, standaloneRouter, http.MethodGet, "/api/scout/me", tenantCToken, nil)
+		if code != http.StatusOK {
+			t.Fatalf("expected 200 on standalone /me, got %d", code)
+		}
+		caps, _ := meStandalone["capabilities"].(map[string]any)
+		if caps["rag"] != false || caps["io"] != false || caps["realtime"] != false {
+			t.Fatalf("expected optional capabilities=false when siblings uninstalled, got %+v", caps)
+		}
+
+		code, extStandalone := doJSONReq(t, standaloneRouter, http.MethodPost, "/api/scout/extract", tenantCToken, map[string]any{
+			"url":      targetSrv.URL + "/public/deep-dive",
+			"saveItem": true,
+		})
+		if code != http.StatusOK {
+			t.Fatalf("expected 200 on standalone /extract even without optional siblings, got %d: %+v", code, extStandalone)
+		}
+	})
 }

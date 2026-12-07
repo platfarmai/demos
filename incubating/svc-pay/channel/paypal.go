@@ -27,6 +27,7 @@ func (*paypalDriver) Meta() DriverMeta {
 		Fields: []FieldSpec{
 			{Key: "client_id", Label: "Client ID", Required: true, Hint: "PayPal Developer Dashboard → Apps & Credentials 获取"},
 			{Key: "client_secret", Label: "Client Secret", Required: true, Secret: true, Hint: "与 Client ID 配对的密钥，AES-GCM 加密存储"},
+			{Key: "webhook_id", Label: "Webhook ID（选填）", Hint: "配置后调用 PayPal verify-webhook-signature 验签，并叠加 Orders v2 主动查单复核"},
 			{Key: "env", Label: "运行环境 (live / sandbox)", Placeholder: "live", Hint: "填 sandbox 连 api-m.sandbox.paypal.com，默认 live 连正式环境"},
 			{Key: "api_base", Label: "自定义 API 地址（选填）", Placeholder: "留空按 env 自动选择"},
 		},
@@ -162,18 +163,7 @@ func (p *paypalDriver) QueryOrder(ctx context.Context, in QueryOrderInput) (PayR
 	if err != nil || status >= 500 {
 		return PayResult{State: StateWaiting}, err
 	}
-	var ord struct {
-		ID            string `json:"id"`
-		Status        string `json:"status"` // CREATED | APPROVED | COMPLETED | VOIDED
-		PurchaseUnits []struct {
-			Payments struct {
-				Captures []struct {
-					ID     string `json:"id"`
-					Status string `json:"status"`
-				} `json:"captures"`
-			} `json:"payments"`
-		} `json:"purchase_units"`
-	}
+	var ord paypalOrderDetail
 	_ = json.Unmarshal(raw, &ord)
 	if ord.Status == "APPROVED" {
 		// 自动执行 Capture 入账
@@ -183,11 +173,11 @@ func (p *paypalDriver) QueryOrder(ctx context.Context, in QueryOrderInput) (PayR
 		}
 	}
 	if ord.Status == "COMPLETED" {
-		capID := ord.ID
-		if len(ord.PurchaseUnits) > 0 && len(ord.PurchaseUnits[0].Payments.Captures) > 0 {
-			capID = ord.PurchaseUnits[0].Payments.Captures[0].ID
+		capID, paidMinor, _ := extractPayPalCompletedCapture(&ord, in.Currency)
+		if capID == "" {
+			capID = ord.ID
 		}
-		return PayResult{State: StateSuccess, ChannelOrderNo: capID}, nil
+		return PayResult{State: StateSuccess, ChannelOrderNo: capID, PaidAmount: paidMinor}, nil
 	}
 	if ord.Status == "VOIDED" {
 		return PayResult{State: StateClosed, ChannelOrderNo: ord.ID}, nil
@@ -315,7 +305,126 @@ func (p *paypalDriver) QueryTransfer(ctx context.Context, in QueryTransferInput)
 	}
 }
 
+type paypalMoney struct {
+	CurrencyCode string `json:"currency_code"`
+	Value        string `json:"value"`
+}
+
+type paypalOrderDetail struct {
+	ID            string `json:"id"`
+	Status        string `json:"status"` // CREATED | APPROVED | COMPLETED | VOIDED
+	PurchaseUnits []struct {
+		ReferenceID string      `json:"reference_id"`
+		CustomID    string      `json:"custom_id"`
+		Amount      paypalMoney `json:"amount"`
+		Payments    struct {
+			Captures []struct {
+				ID       string      `json:"id"`
+				Status   string      `json:"status"`
+				CustomID string      `json:"custom_id"`
+				Amount   paypalMoney `json:"amount"`
+			} `json:"captures"`
+		} `json:"payments"`
+	} `json:"purchase_units"`
+}
+
+func extractPayPalCompletedCapture(ord *paypalOrderDetail, fallbackCurrency string) (capID string, paidMinor int64, customID string) {
+	if ord == nil || len(ord.PurchaseUnits) == 0 {
+		return "", 0, ""
+	}
+	pu := ord.PurchaseUnits[0]
+	customID = nonEmpty(pu.CustomID, pu.ReferenceID)
+	cur := nonEmpty(pu.Amount.CurrencyCode, fallbackCurrency)
+	if len(pu.Payments.Captures) > 0 {
+		for _, c := range pu.Payments.Captures {
+			if strings.EqualFold(c.Status, "COMPLETED") {
+				capID = c.ID
+				if customID == "" {
+					customID = c.CustomID
+				}
+				cCur := nonEmpty(c.Amount.CurrencyCode, cur)
+				if c.Amount.Value != "" {
+					if amt, err := ParseDecimalToMinor(c.Amount.Value, cCur); err == nil {
+						paidMinor = amt
+					}
+				}
+				break
+			}
+		}
+	}
+	if paidMinor <= 0 && pu.Amount.Value != "" {
+		if amt, err := ParseDecimalToMinor(pu.Amount.Value, cur); err == nil {
+			paidMinor = amt
+		}
+	}
+	return capID, paidMinor, strings.TrimSpace(customID)
+}
+
+func verifyPayPalWebhookSignature(ctx context.Context, hdr http.Header, rawBody []byte, cfg map[string]string, webhookID string) error {
+	authAlgo := strings.TrimSpace(hdr.Get("PAYPAL-AUTH-ALGO"))
+	certURL := strings.TrimSpace(hdr.Get("PAYPAL-CERT-URL"))
+	transmissionID := strings.TrimSpace(hdr.Get("PAYPAL-TRANSMISSION-ID"))
+	transmissionSig := strings.TrimSpace(hdr.Get("PAYPAL-TRANSMISSION-SIG"))
+	transmissionTime := strings.TrimSpace(hdr.Get("PAYPAL-TRANSMISSION-TIME"))
+	if authAlgo == "" || certURL == "" || transmissionID == "" || transmissionSig == "" || transmissionTime == "" {
+		return fmt.Errorf("missing PayPal webhook signature headers")
+	}
+	verifyPayload := map[string]any{
+		"auth_algo":         authAlgo,
+		"cert_url":          certURL,
+		"transmission_id":   transmissionID,
+		"transmission_sig":  transmissionSig,
+		"transmission_time": transmissionTime,
+		"webhook_id":        webhookID,
+		"webhook_event":     json.RawMessage(rawBody),
+	}
+	status, respRaw, err := paypalJSON(ctx, cfg, http.MethodPost, "/v1/notifications/verify-webhook-signature", verifyPayload, "")
+	if err != nil {
+		return fmt.Errorf("paypal verify-webhook-signature error: %w", err)
+	}
+	var out struct {
+		VerificationStatus string `json:"verification_status"`
+	}
+	_ = json.Unmarshal(respRaw, &out)
+	if status < 200 || status >= 300 || !strings.EqualFold(out.VerificationStatus, "SUCCESS") {
+		return fmt.Errorf("paypal webhook signature verification failed (status=%d verification=%s)", status, out.VerificationStatus)
+	}
+	return nil
+}
+
+func resolvePayPalOrderIDFromWebhook(evType string, resID, explicitOrderID, relatedOrderID string, links []struct {
+	Href string `json:"href"`
+	Rel  string `json:"rel"`
+}) string {
+	if strings.HasPrefix(evType, "CHECKOUT.ORDER.") {
+		return strings.TrimSpace(resID)
+	}
+	if v := strings.TrimSpace(relatedOrderID); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(explicitOrderID); v != "" {
+		return v
+	}
+	for _, l := range links {
+		if strings.EqualFold(l.Rel, "up") {
+			if idx := strings.Index(l.Href, "/v2/checkout/orders/"); idx >= 0 {
+				rest := l.Href[idx+len("/v2/checkout/orders/"):]
+				if slash := strings.IndexAny(rest, "/?"); slash >= 0 {
+					rest = rest[:slash]
+				}
+				if strings.TrimSpace(rest) != "" {
+					return strings.TrimSpace(rest)
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(resID)
+}
+
 func (p *paypalDriver) ParseNotify(r *http.Request, cfg map[string]string) (NotifyEvent, error) {
+	if strings.TrimSpace(cfg["client_id"]) == "" || strings.TrimSpace(cfg["client_secret"]) == "" {
+		return NotifyEvent{}, fmt.Errorf("paypal client_id / client_secret 未配置")
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		return NotifyEvent{}, err
@@ -323,24 +432,105 @@ func (p *paypalDriver) ParseNotify(r *http.Request, cfg map[string]string) (Noti
 	var ev struct {
 		EventType string `json:"event_type"`
 		Resource  struct {
-			ID       string `json:"id"`
-			CustomID string `json:"custom_id"`
+			ID                string `json:"id"`
+			OrderID           string `json:"order_id"`
+			CustomID          string `json:"custom_id"`
+			SupplementaryData struct {
+				RelatedIDs struct {
+					OrderID string `json:"order_id"`
+				} `json:"related_ids"`
+			} `json:"supplementary_data"`
+			PurchaseUnits []struct {
+				ReferenceID string `json:"reference_id"`
+				CustomID    string `json:"custom_id"`
+			} `json:"purchase_units"`
+			Links []struct {
+				Href string `json:"href"`
+				Rel  string `json:"rel"`
+			} `json:"links"`
 		} `json:"resource"`
 	}
 	if err := json.Unmarshal(body, &ev); err != nil {
-		return NotifyEvent{}, err
+		return NotifyEvent{}, fmt.Errorf("invalid paypal webhook json: %w", err)
 	}
-	if ev.EventType == "PAYMENT.CAPTURE.COMPLETED" && ev.Resource.CustomID != "" {
-		// 为防伪造回调，拿到 custom_id 后再走一次主动查单复核或校验 Webhook ID
+
+	if webhookID := strings.TrimSpace(cfg["webhook_id"]); webhookID != "" {
+		if err := verifyPayPalWebhookSignature(r.Context(), r.Header, body, cfg, webhookID); err != nil {
+			return NotifyEvent{}, err
+		}
+	}
+
+	evType := strings.ToUpper(strings.TrimSpace(ev.EventType))
+	switch evType {
+	case "PAYMENT.CAPTURE.COMPLETED", "CHECKOUT.ORDER.COMPLETED", "CHECKOUT.ORDER.APPROVED":
+		paypalOrderID := resolvePayPalOrderIDFromWebhook(
+			evType,
+			ev.Resource.ID,
+			ev.Resource.OrderID,
+			ev.Resource.SupplementaryData.RelatedIDs.OrderID,
+			ev.Resource.Links,
+		)
+		if paypalOrderID == "" {
+			return NotifyEvent{}, fmt.Errorf("paypal webhook missing order id")
+		}
+		status, liveRaw, err := paypalJSON(r.Context(), cfg, http.MethodGet, "/v2/checkout/orders/"+url.PathEscape(paypalOrderID), nil, "")
+		if err != nil {
+			return NotifyEvent{}, fmt.Errorf("paypal active order verification failed: %w", err)
+		}
+		if status < 200 || status >= 300 {
+			return NotifyEvent{}, fmt.Errorf("paypal active order query HTTP %d", status)
+		}
+		var liveOrd paypalOrderDetail
+		if err := json.Unmarshal(liveRaw, &liveOrd); err != nil {
+			return NotifyEvent{}, fmt.Errorf("paypal decode live order: %w", err)
+		}
+		if strings.EqualFold(liveOrd.Status, "APPROVED") && evType == "CHECKOUT.ORDER.APPROVED" {
+			webhookCustom := strings.TrimSpace(ev.Resource.CustomID)
+			if webhookCustom == "" && len(ev.Resource.PurchaseUnits) > 0 {
+				webhookCustom = nonEmpty(ev.Resource.PurchaseUnits[0].CustomID, ev.Resource.PurchaseUnits[0].ReferenceID)
+			}
+			cStatus, cRaw, cerr := paypalJSON(r.Context(), cfg, http.MethodPost, "/v2/checkout/orders/"+url.PathEscape(paypalOrderID)+"/capture", map[string]any{}, "cap_"+nonEmpty(webhookCustom, paypalOrderID))
+			if cerr != nil || cStatus >= 300 {
+				return NotifyEvent{}, fmt.Errorf("paypal auto-capture failed (HTTP %d)", cStatus)
+			}
+			_ = json.Unmarshal(cRaw, &liveOrd)
+		}
+		if !strings.EqualFold(liveOrd.Status, "COMPLETED") {
+			return NotifyEvent{}, fmt.Errorf("paypal live order %s status is %q, expected COMPLETED", paypalOrderID, liveOrd.Status)
+		}
+		if len(liveOrd.PurchaseUnits) > 0 && len(liveOrd.PurchaseUnits[0].Payments.Captures) > 0 {
+			capID, _, _ := extractPayPalCompletedCapture(&liveOrd, "USD")
+			if capID == "" {
+				return NotifyEvent{}, fmt.Errorf("paypal live order %s has no COMPLETED capture", paypalOrderID)
+			}
+		}
+		capID, paidMinor, liveCustomID := extractPayPalCompletedCapture(&liveOrd, "USD")
+		if paidMinor <= 0 {
+			return NotifyEvent{}, fmt.Errorf("paypal live order %s missing valid paid amount", paypalOrderID)
+		}
+		claimCustomID := strings.TrimSpace(ev.Resource.CustomID)
+		if claimCustomID == "" && len(ev.Resource.PurchaseUnits) > 0 {
+			claimCustomID = nonEmpty(ev.Resource.PurchaseUnits[0].CustomID, ev.Resource.PurchaseUnits[0].ReferenceID)
+		}
+		if liveCustomID != "" && claimCustomID != "" && liveCustomID != claimCustomID {
+			return NotifyEvent{}, fmt.Errorf("paypal order custom_id mismatch: webhook=%q live=%q", claimCustomID, liveCustomID)
+		}
+		orderNo := nonEmpty(liveCustomID, claimCustomID)
+		if orderNo == "" {
+			return NotifyEvent{}, fmt.Errorf("paypal live order %s missing merchant order reference", paypalOrderID)
+		}
+		channelNo := nonEmpty(capID, ev.Resource.ID, liveOrd.ID)
 		return NotifyEvent{
 			Kind:           "pay",
-			OrderNo:        ev.Resource.CustomID,
-			ChannelNo:      ev.Resource.ID,
+			OrderNo:        orderNo,
+			ChannelNo:      channelNo,
 			State:          StateSuccess,
+			Amount:         paidMinor,
 			AckStatus:      200,
 			AckContentType: "application/json",
 			AckBody:        `{"ok":true}`,
 		}, nil
+	default:
+		return NotifyEvent{Kind: "ignore", AckStatus: 200, AckContentType: "application/json", AckBody: `{"ok":true}`}, nil
 	}
-	return NotifyEvent{Kind: "ignore", AckStatus: 200, AckContentType: "application/json", AckBody: `{"ok":true}`}, nil
 }

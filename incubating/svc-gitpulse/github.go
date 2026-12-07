@@ -16,20 +16,22 @@ const ghBase = "https://api.github.com"
 
 type ghClient struct {
 	token string
+	base  string
 	hc    *http.Client
 }
 
-// newGHClient：repo 自带 token 优先，留空 fallback 全局 GITHUB_TOKEN。
+// newGHClient：repo 自带 token 优先，留空 fallback 全局 GITHUB_TOKEN；透传 PF_OUTBOUND_PROXY。
 func newGHClient(repoToken string) *ghClient {
 	tok := repoToken
 	if tok == "" {
 		tok = os.Getenv("GITHUB_TOKEN")
 	}
-	return &ghClient{token: tok, hc: &http.Client{Timeout: 30 * time.Second}}
+	base := envOr("GITHUB_API_URL", ghBase)
+	return &ghClient{token: tok, base: base, hc: newProxyHTTPClient(30 * time.Second)}
 }
 
 func (g *ghClient) get(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ghBase+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.base+path, nil)
 	if err != nil {
 		return err
 	}

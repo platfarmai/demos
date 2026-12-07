@@ -74,6 +74,7 @@ type mockDexPlatform struct {
 	mu             sync.Mutex
 	balances       map[string]string // lower(addr) -> balance decimal
 	nftOwners      map[string]string // lower(contract)+"#"+tokenId -> owner
+	ssoIdentities  map[int][]pfclient.ExternalIdentity
 	realtimeEvents []pfclient.RealtimePushRequest
 	auditEvents    []pfclient.AuditEvent
 }
@@ -81,10 +82,25 @@ type mockDexPlatform struct {
 func newMockDexPlatform(t *testing.T) (*httptest.Server, *mockDexPlatform, *pfclient.Client) {
 	t.Helper()
 	st := &mockDexPlatform{
-		balances:  make(map[string]string),
-		nftOwners: make(map[string]string),
+		balances:      make(map[string]string),
+		nftOwners:     make(map[string]string),
+		ssoIdentities: make(map[int][]pfclient.ExternalIdentity),
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("/auth/identities", func(w http.ResponseWriter, r *http.Request) {
+		ut := strings.TrimSpace(r.Header.Get("X-PF-User-Token"))
+		cl, err := pfauth.Verify(ut)
+		if err != nil || cl == nil || cl.UserId <= 0 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		st.mu.Lock()
+		items := append([]pfclient.ExternalIdentity(nil), st.ssoIdentities[cl.UserId]...)
+		st.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"identities": items})
+	})
 	mux.HandleFunc("/api/chain/query/balance", func(w http.ResponseWriter, r *http.Request) {
 		var req pfclient.ChainBalanceRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -642,5 +658,66 @@ func TestSolanaEd25519AndERC721Order(t *testing.T) {
 	})
 	if nftCode != http.StatusCreated {
 		t.Fatalf("erc721 signed order failed: %d %v", nftCode, nftResp)
+	}
+}
+
+// 6. Bound Wallets Prefill via /auth/identities, Tenant Override Guard & DEX_UPSTREAM_QUOTE_URL SSRF Guard
+func TestDexBoundWalletsTenantOverrideAndSSRFGuard(t *testing.T) {
+	priv := setupTestRSA(t)
+	_, platformState, pfc := newMockDexPlatform(t)
+	r := newTestDexEngine(t, pfc)
+
+	_, evmAddr := generateTestEVMWallet(t)
+	solPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	solAddr := encodeBase58(solPub)
+
+	platformState.mu.Lock()
+	platformState.ssoIdentities[88] = []pfclient.ExternalIdentity{
+		{UserID: 88, Provider: "web3_evm", ExternalID: "eip155:1:" + strings.ToLower(evmAddr)},
+		{UserID: 88, Provider: "solana", ExternalID: solAddr},
+		{UserID: 88, Provider: "github", ExternalID: "octocat"},
+	}
+	platformState.mu.Unlock()
+
+	traderTok := mintAccessJWT(t, priv, 88, "web3_trader", "trader", 1)
+	meCode, meBody := doJSONRequest(t, r, http.MethodGet, "/api/dex/me", traderTok, nil)
+	if meCode != http.StatusOK {
+		t.Fatalf("GET /api/dex/me failed: %d %v", meCode, meBody)
+	}
+	bw, _ := meBody["boundWallets"].([]any)
+	if len(bw) != 2 {
+		t.Fatalf("expected 2 boundWallets (EVM + Solana, excluding github), got %v", bw)
+	}
+	if bw[0].(map[string]any)["address"] != evmAddr {
+		t.Fatalf("expected EIP-55 EVM address %s, got %v", evmAddr, bw[0])
+	}
+
+	// Tenant Admin (tenantId=1) cannot mutate config for tenantId=2; SuperAdmin (tenantId=0) can!
+	tenantAdminTok := mintAccessJWT(t, priv, 2, "t1_admin", "admin", 1)
+	superAdminTok := mintAccessJWT(t, priv, 1, "root_admin", "admin", 0)
+
+	c1, b1 := doJSONRequest(t, r, http.MethodPut, "/api/dex/config?tenantId=2", tenantAdminTok, map[string]any{
+		"partnerFeeBps": 40,
+	})
+	if c1 != http.StatusOK || int(b1["config"].(map[string]any)["tenantId"].(float64)) != 1 {
+		t.Fatalf("tenant admin must NOT override tenantId=2, got %d %v", c1, b1)
+	}
+	c2, b2 := doJSONRequest(t, r, http.MethodPut, "/api/dex/config?tenantId=2", superAdminTok, map[string]any{
+		"partnerFeeBps": 45,
+	})
+	if c2 != http.StatusOK || int(b2["config"].(map[string]any)["tenantId"].(float64)) != 2 {
+		t.Fatalf("superadmin must override tenantId=2, got %d %v", c2, b2)
+	}
+
+	// DEX_UPSTREAM_QUOTE_URL SSRF guard blocks metadata / core-net endpoints
+	t.Setenv("PFNET_ALLOW_LOCAL_TEST", "0")
+	t.Setenv("DEX_UPSTREAM_QUOTE_URL", "http://169.254.169.254/latest/meta-data/")
+	if _, err := fetchExternalAggregatorQuote(
+		httptest.NewRequest(http.MethodPost, "/", nil).Context(),
+		"ethereum", 1, "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "ETH",
+		"0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "USDC",
+		big.NewInt(1e18), 15, 50, map[string]bool{},
+	); err == nil {
+		t.Fatalf("expected SSRF validation error on metadata DEX_UPSTREAM_QUOTE_URL")
 	}
 }

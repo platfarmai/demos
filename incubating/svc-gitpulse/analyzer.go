@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/platfarmai/sdk/go/pfclient"
 )
 
 var (
@@ -267,7 +269,47 @@ func runReport(ctx context.Context, db *pgxpool.Pool, ai *aiClient, repo Repo, k
 		}
 	}
 	log.Printf("analysis %s stored for %s/%s (%d commits)", kind, repo.Owner, repo.Name, stats.Commits)
+	pushDigestNotifications(ctx, repo, kind, summary, stats.Commits)
 	return nil
+}
+
+func pushDigestNotifications(ctx context.Context, repo Repo, kind, summary string, commits int) {
+	if pfCli == nil {
+		return
+	}
+	tid := repo.TenantID
+	if tid <= 0 {
+		tid = 1
+	}
+	nctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
+	_ = pfCli.RealtimePush(nctx, pfclient.RealtimePushRequest{
+		TenantID: tid,
+		Topic:    "gitpulse",
+		Event:    "gitpulse.digest.ready",
+		Data: map[string]any{
+			"repoId":  repo.ID,
+			"repo":    repo.Owner + "/" + repo.Name,
+			"kind":    kind,
+			"commits": commits,
+			"summary": summary,
+		},
+	})
+
+	to := strings.TrimSpace(os.Getenv("GITPULSE_NOTIFY_TO"))
+	if to == "" && strings.TrimSpace(repo.CreatedBy) != "" {
+		to = strings.TrimSpace(repo.CreatedBy)
+	}
+	if to != "" {
+		_ = pfCli.NotifySend(nctx, pfclient.NotifyRequest{
+			TenantID: tid,
+			Channel:  "inbox",
+			To:       to,
+			Subject:  fmt.Sprintf("[GitPulse] %s/%s %s", repo.Owner, repo.Name, kind),
+			Body:     summary,
+		})
+	}
 }
 
 // ruleSummary：AI 不可用时的降级报告。

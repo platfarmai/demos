@@ -1,0 +1,66 @@
+# svc-gitpulse — GitHub 提交分析与项目周期管理：定时轮询 commit 元数据，
+# AI 生成中文日报/周报与规范检查，前端提 issue 自动关联修复 commit 并核验 lead time。
+manifest: v1
+id: svc-gitpulse
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/gitpulse
+  strip_path: false
+  public_routes:
+    - GET /console/*
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  optional_calls:
+    - svc-realtime:publish
+    - svc-notify:send
+
+limits:
+  rate_per_minute: 120
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理监控仓库、分支与访问令牌 }
+    - { name: viewer, desc: 查看提交时间线、规范率、日报周报与问题闭环 }
+  bootstrap: platform-admin=admin
+
+admin_ui:
+  path: /console
+  embed: true
+  title: GitPulse
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - GITPULSE_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+    - GITHUB_TOKEN
+    - ANTHROPIC_API_KEY
+    - ANTHROPIC_BASE_URL
+    - GITPULSE_AI_MODEL
+    - GITPULSE_POLL_MINUTES
+    - GITPULSE_NOTIFY_TO
+
+data:
+  database: pf_svc_gitpulse
+
+test:
+  command: /contract-test
