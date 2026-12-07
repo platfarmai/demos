@@ -1,0 +1,143 @@
+# svc-seo — SEO 收录推送 & 多平台服务端转化回传极简中心
+# 核心定位：轻量、零冗余、零明文 PII/密钥入库，一站解决两大核心诉求：
+#   1. SEO URL 收录推送与社媒卡片预热 (kind="url")：IndexNow (Bing/Yandex/Naver + 自动托管 <key>.txt)、Google Indexing API v3 & Sitemap Ping、Facebook Graph OG Scrape；
+#   2. 多平台广告/流量服务端转化回传 CAPI (kind="conversion")：GA4 Measurement Protocol、Google Ads Data Manager、Bing UET CAPI、Facebook/Meta Conversions API；
+#   3. 双模式协同：支持 Hub 中心直推 + Relay 业务站加密转发至中心 (如 ads.mmom.com)，并支持旁路智能镜像至 svc-ads (/track & /purchase，防非 Google 点击污染 gclid)。
+manifest: v1
+id: svc-seo
+version: 0.1.0
+lang: go
+trust: first-party
+
+source:
+  type: build
+
+mount:
+  path: /api/seo
+  strip_path: false
+  public_routes:
+    - GET /console/*
+    - GET /public/init.js
+    - GET /public/indexnow/*
+    - POST /public/collect
+    - OPTIONS /public/collect
+    - POST /public/ingest
+
+auth:
+  required: true
+  accept_service_tokens:
+    - "*"
+
+permissions:
+  needs_identity: true
+  optional_calls:
+    - svc-config:read
+    - svc-config:write
+    - svc-audit:write
+    - svc-ads:ingest
+    - svc-realtime:publish
+
+limits:
+  rate_per_minute: 1200
+
+roles:
+  vocabulary:
+    - { name: admin, desc: 管理当前租户 SEO 站点、渠道密钥、签发上报令牌及执行收录推送与转化重放 }
+    - { name: operator, desc: 查看站点与投递队列、推送 URL 收录、测试转化回传与触发队列重试 }
+  bootstrap: platform-admin=admin
+
+exposes:
+  scopes:
+    - { name: seo.read, desc: 查询 SEO 站点脱敏配置与多渠道投递队列记录 }
+    - { name: seo.push, desc: 推送 URL 收录/社媒预热、上报服务端转化事件与触发队列执行/重试 }
+    - { name: seo.admin, desc: 创建、更新、删除 SEO 站点及轮换上报令牌与渠道密钥 }
+
+open_api:
+  - { route: "GET /api/seo/sites", scope: seo.read }
+  - { route: "POST /api/seo/urls", scope: seo.push }
+  - { route: "POST /api/seo/conversions", scope: seo.push }
+  - { route: "GET /api/seo/deliveries", scope: seo.read }
+
+mcp_tools:
+  - name: seo.push_urls
+    desc: 向指定站点的已启用搜索引擎与社媒渠道（IndexNow / Google Indexing / Sitemap / Facebook OG Scrape 或 Relay 中心）批量推送 URL 收录与缓存刷新
+    route: POST /api/seo/urls
+    scope: seo.push
+    approval_required: false
+    input_schema:
+      type: object
+      required: [site_key, urls]
+      properties:
+        site_key: { type: string, description: "站点唯一标识（如 clearfell、mmom）" }
+        urls:
+          type: array
+          items: { type: string }
+          description: "待推送收录或刷新的完整 URL 列表（1~100 条）"
+        action:
+          type: string
+          enum: [URL_UPDATED, URL_DELETED, SITEMAP_PING]
+          description: "推送动作（默认 URL_UPDATED）"
+        channels:
+          type: array
+          items: { type: string, enum: [indexnow, google_indexing, fb_scrape] }
+          description: "可选指定推送渠道子集；留空则推送该站点所有已启用 URL 渠道"
+  - name: seo.report_conversion
+    desc: 上报多平台服务端转化事件（自动对 email/phone 内存 SHA-256 哈希零明文落库，分发至 GA4 MP / Google Ads / Bing CAPI / Meta CAPI / Relay 或 svc-ads 镜像）
+    route: POST /api/seo/conversions
+    scope: seo.push
+    approval_required: false
+    input_schema:
+      type: object
+      required: [site_key, event]
+      properties:
+        site_key: { type: string, description: "站点唯一标识" }
+        event: { type: string, description: "事件名称（如 purchase、add_to_cart、begin_checkout、sign_up、lead）" }
+        order_no: { type: string, description: "订单号（purchase 事件必填以保障幂等去重）" }
+        value: { type: number, description: "转化金额" }
+        currency: { type: string, description: "3 位大写币种（默认 USD）" }
+        gclid: { type: string }
+        msclkid: { type: string }
+        fbclid: { type: string }
+        email: { type: string, description: "可选用户邮箱（服务端内存即刻归一化并 SHA-256 哈希，绝不落库明文）" }
+        phone: { type: string, description: "可选手机号（服务端内存即刻归一化并 SHA-256 哈希，绝不落库明文）" }
+  - name: seo.list_deliveries
+    desc: 查询当前租户下的 URL 收录与转化回传投递队列、HTTP 状态码与重试诊断记录
+    route: GET /api/seo/deliveries
+    scope: seo.read
+    approval_required: false
+    input_schema:
+      type: object
+      properties:
+        site_key: { type: string, description: "按站点标识筛选" }
+        kind: { type: string, enum: [url, conversion], description: "按任务类别筛选" }
+        channel: { type: string, description: "按目标渠道筛选（indexnow/google_indexing/fb_scrape/google_mp/google_ads/bing_capi/fb_capi/hub_relay/ads_mirror）" }
+        status: { type: string, enum: [queued, retry, success, failed, skipped], description: "按投递状态筛选" }
+        limit: { type: integer, description: "单页条数（默认 50，最大 200）" }
+
+admin_ui:
+  path: /console
+  embed: true
+  title: "SEO 与转化上报"
+
+runtime:
+  port: 8080
+  health: /healthz
+  outbound_proxy: optional
+  env:
+    - SEO_DATABASE_URL
+    - DATABASE_URL
+    - JWT_PUBLIC_KEY_FILE
+    - GATEWAY_URL
+    - PF_CLIENT_ID
+    - PF_CLIENT_SECRET
+    - PF_OUTBOUND_PROXY
+    - SEO_VAULT_KEY
+    - SEO_ADS_INTERNAL_URL
+    - SEO_WORKER_INTERVAL
+
+data:
+  database: pf_svc_seo
+  schema: svc_seo
+
+test:
+  command: /contract-test
