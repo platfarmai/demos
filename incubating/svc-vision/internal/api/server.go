@@ -274,7 +274,7 @@ func (s *Server) mountConsole(r *gin.Engine, g *gin.RouterGroup) {
 		BasePath:  consolePrefix,
 		DistFS:    s.dist,
 		EntryName: "index.html",
-		HeadHTML:  `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css">`,
+		HeadHTML:   pfinertia.DefaultPFUIHead,
 	})
 	engine.MountStatic(r)
 
