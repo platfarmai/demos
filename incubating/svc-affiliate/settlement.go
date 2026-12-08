@@ -192,7 +192,8 @@ func (s *server) settleRewardByID(ctx context.Context, rewardID int64, allowEarl
 				"tickets":         rwd.RewardDraws,
 				"idempotency_key": "aff-draw-" + rwd.RewardNo,
 				"idempotencyKey":  "aff-draw-" + rwd.RewardNo,
-				"source":          "svc-affiliate",
+				"source":          "affiliate",
+				"source_ref":      rwd.RewardNo,
 				"reason":          fmt.Sprintf("affiliate:%s:%s", rwd.TriggerType, rwd.RewardNo),
 			}
 			if campaignCode != "" {

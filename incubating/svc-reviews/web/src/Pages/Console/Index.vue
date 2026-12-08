@@ -445,43 +445,44 @@ Content-Type: application/json`;
       </pf-alert>
 
       <!-- Summary Metric Cards -->
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">管理海外站点数 (租户 #{{ auth.tenantId || 1 }})</div>
-          <div class="text-[22px] font-bold">{{ units.length }}</div>
+      <div class="pf-kpi-grid">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">管理海外站点数 (租户 #{{ auth.tenantId || 1 }})</div>
+          <div class="pf-kpi-value">{{ units.length }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">累计 Trustpilot 评价</div>
-          <div class="text-[22px] font-bold text-emerald-600">{{ totalSyncedReviews }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">累计 Trustpilot 评价</div>
+          <div class="pf-kpi-value text-emerald-600">{{ totalSyncedReviews }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">订单自动邀评单数</div>
-          <div class="text-[22px] font-bold text-sky-600">{{ totalInvitations }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">订单自动邀评单数</div>
+          <div class="pf-kpi-value text-sky-600">{{ totalInvitations }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">已核验幂等发奖笔数</div>
-          <div class="text-[22px] font-bold text-amber-600">{{ totalRewarded }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">已核验幂等发奖笔数</div>
+          <div class="pf-kpi-value text-amber-600">{{ totalRewarded }}</div>
         </div>
       </div>
 
       <!-- Tabs -->
-      <div class="pf-toolbar mb-4 flex-wrap">
-        <pf-button :variant="tab === 'units' ? 'primary' : 'default'" size="sm" @click="tab = 'units'">
+      <div class="pf-tabs" role="tablist">
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'units' }" @click="tab = 'units'">
           1. 站点与核验发奖配置 ({{ units.length }})
-        </pf-button>
-        <pf-button :variant="tab === 'invitations' ? 'primary' : 'default'" size="sm" @click="tab = 'invitations'">
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'invitations' }" @click="tab = 'invitations'">
           2. 订单自动邀评与流水 ({{ invitationList.length }})
-        </pf-button>
-        <pf-button
-          :variant="tab === 'items' ? 'primary' : 'default'"
-          size="sm"
+        </button>
+        <button
+          type="button"
+          class="pf-tab"
+          :class="{ 'is-active': tab === 'items' }"
           @click="
             tab = 'items';
             fetchItems();
           "
         >
           3. 评价精选管理与发奖台账 ({{ itemList.length }})
-        </pf-button>
+        </button>
       </div>
 
       <!-- TAB 1: Business Units & Reward Configuration -->
@@ -627,8 +628,9 @@ Content-Type: application/json`;
         </div>
 
         <!-- Units Table -->
-        <div class="pf-card overflow-x-auto">
-          <table class="pf-table w-full">
+        <div class="pf-card">
+          <div class="pf-table-scroll">
+            <table class="pf-table w-full">
             <thead>
               <tr>
                 <th>站点 / 域名</th>
@@ -696,6 +698,7 @@ Content-Type: application/json`;
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 
@@ -749,8 +752,9 @@ Content-Type: application/json`;
           </pf-alert>
         </div>
 
-        <div class="pf-card overflow-x-auto">
-          <table class="pf-table w-full">
+        <div class="pf-card">
+          <div class="pf-table-scroll">
+            <table class="pf-table w-full">
             <thead>
               <tr>
                 <th>订单号 (order_no)</th>
@@ -789,6 +793,7 @@ Content-Type: application/json`;
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 
@@ -836,8 +841,9 @@ Content-Type: application/json`;
           </div>
         </div>
 
-        <div class="pf-card overflow-x-auto">
-          <table class="pf-table w-full">
+        <div class="pf-card">
+          <div class="pf-table-scroll">
+            <table class="pf-table w-full">
             <thead>
               <tr>
                 <th>站点 / 星级</th>
@@ -914,6 +920,7 @@ Content-Type: application/json`;
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
     </div>

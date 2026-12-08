@@ -22,12 +22,13 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// seedDefaultLiveChatChannels optionally creates comma-separated livechat channels declared in
-// RELAY_DEFAULT_LIVECHAT_CHANNEL (e.g. "web_support" or "fc-livechat") under tenant 1 on startup.
+// seedDefaultLiveChatChannels ensures comma-separated livechat channels from
+// RELAY_DEFAULT_LIVECHAT_CHANNEL (default: "fc-livechat") exist on startup so
+// embedded storefront widgets work out-of-the-box with zero manual DB setup.
 func seedDefaultLiveChatChannels(db *gorm.DB) {
 	raw := strings.TrimSpace(os.Getenv("RELAY_DEFAULT_LIVECHAT_CHANNEL"))
 	if raw == "" {
-		return
+		raw = "fc-livechat"
 	}
 	for _, part := range strings.Split(raw, ",") {
 		code, err := NormalizeChannelCode(part)
@@ -168,12 +169,22 @@ func (s *server) handlePublicLiveChatSession(c *gin.Context) {
 		SessionToken string         `json:"sessionToken"`
 		VisitorID    string         `json:"visitorId"`
 		VisitorName  string         `json:"visitorName"`
+		VisitorEmail string         `json:"visitorEmail"`
+		OrderNo      string         `json:"orderNo"`
 		Metadata     map[string]any `json:"metadata"`
 		TenantID     int            `json:"tenantId"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid session payload"})
 		return
+	}
+	visitorEmail := strings.ToLower(strings.TrimSpace(in.VisitorEmail))
+	if visitorEmail != "" {
+		at := strings.IndexByte(visitorEmail, '@')
+		if at <= 0 || at >= len(visitorEmail)-3 || !strings.Contains(visitorEmail[at+1:], ".") || strings.ContainsAny(visitorEmail, " \t\r\n") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "valid email address is required"})
+			return
+		}
 	}
 	tenantHint := in.TenantID
 	if tenantHint == 0 {
@@ -215,6 +226,20 @@ func (s *server) handlePublicLiveChatSession(c *gin.Context) {
 		visitorID = generateVisitorID()
 	}
 	visitorName := strings.TrimSpace(in.VisitorName)
+	if visitorEmail != "" {
+		if in.Metadata == nil {
+			in.Metadata = map[string]any{}
+		}
+		in.Metadata["email"] = visitorEmail
+		if ord := strings.TrimSpace(in.OrderNo); ord != "" {
+			in.Metadata["orderNo"] = ord
+		}
+		if visitorName != "" && !strings.Contains(strings.ToLower(visitorName), visitorEmail) {
+			visitorName = visitorName + " <" + visitorEmail + ">"
+		} else if visitorName == "" {
+			visitorName = visitorEmail
+		}
+	}
 	if visitorName == "" {
 		short := visitorID
 		if len(short) > 10 {
@@ -248,6 +273,7 @@ func (s *server) handlePublicLiveChatSession(c *gin.Context) {
 		"realtimeTopic": "livechat:" + conv.ConvNo,
 		"channelCode":   ch.ChannelCode,
 		"visitorId":     visitorID,
+		"visitorEmail":  visitorEmail,
 		"peerName":      conv.PeerName,
 	})
 }
@@ -391,11 +417,14 @@ const liveChatWidgetJS = `(function () {
 
   var channelCode = (script && script.getAttribute("data-channel")) || "livechat";
   var title = (script && script.getAttribute("data-title")) || "Live Support";
-  var greeting = (script && script.getAttribute("data-greeting")) || "Hi! How can we help you today?";
-  var placeholder = (script && script.getAttribute("data-placeholder")) || "Type a message...";
-  var sendLabel = (script && script.getAttribute("data-send")) || "Send";
+  var isZh = ((document.documentElement && document.documentElement.lang) || navigator.language || "").toLowerCase().indexOf("zh") === 0;
+  var greeting = (script && script.getAttribute("data-greeting")) || (isZh ? "您好！请问有什么可以帮您？" : "Hi! How can we help you today?");
+  var placeholder = (script && script.getAttribute("data-placeholder")) || (isZh ? "输入消息..." : "Type a message...");
+  var sendLabel = (script && script.getAttribute("data-send")) || (isZh ? "发送" : "Send");
   var accent = (script && script.getAttribute("data-color")) || "#2563eb";
   var visitorName = (script && script.getAttribute("data-visitor-name")) || "";
+  var visitorEmail = (script && script.getAttribute("data-visitor-email")) || "";
+  var requireEmail = (script && script.getAttribute("data-require-email")) !== "false";
   var tenantId = (script && script.getAttribute("data-tenant-id")) || "";
   var apiBase = (script && script.getAttribute("data-api-base")) || "";
   if (!apiBase && script && script.src) {
@@ -408,13 +437,43 @@ const liveChatWidgetJS = `(function () {
   }
   apiBase = apiBase.replace(/\/+$/, "");
 
+  function pickAccentInk(hex) {
+    var m = /^#?([0-9a-f]{6})$/i.exec((hex || "").trim());
+    if (!m) return "#ffffff";
+    var n = parseInt(m[1], 16);
+    var r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    var lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return lum > 0.62 ? "#051b0e" : "#ffffff";
+  }
+  var accentInk = pickAccentInk(accent);
+
   var storageKey = "pf_relay_lc_" + channelCode;
-  var state = { open: false, session: null, messages: [], lastId: 0, pollTimer: null };
+  var profileKey = "pf_relay_lc_profile_" + channelCode;
+  var state = { open: false, session: null, profile: { email: visitorEmail.trim(), name: visitorName.trim(), orderNo: "" }, messages: [], lastId: 0, pollTimer: null };
 
   try {
+    var savedProf = localStorage.getItem(profileKey);
+    if (savedProf) {
+      var parsedProf = JSON.parse(savedProf);
+      if (parsedProf && parsedProf.email && !state.profile.email) state.profile.email = parsedProf.email;
+      if (parsedProf && parsedProf.name && !state.profile.name) state.profile.name = parsedProf.name;
+      if (parsedProf && parsedProf.orderNo) state.profile.orderNo = parsedProf.orderNo;
+    }
     var saved = localStorage.getItem(storageKey);
-    if (saved) state.session = JSON.parse(saved);
+    if (saved) {
+      var parsedSess = JSON.parse(saved);
+      if (parsedSess && parsedSess.convNo && parsedSess.sessionToken) {
+        if (!requireEmail || state.profile.email || (parsedSess.visitorEmail) || (parsedSess.peerName && parsedSess.peerName.indexOf("@") !== -1)) {
+          state.session = parsedSess;
+          if (!state.profile.email && parsedSess.visitorEmail) state.profile.email = parsedSess.visitorEmail;
+        }
+      }
+    }
   } catch (e) {}
+
+  function validEmail(s) {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test((s || "").trim());
+  }
 
   var host = document.createElement("div");
   host.id = "pf-relay-livechat-host";
@@ -426,21 +485,32 @@ const liveChatWidgetJS = `(function () {
   var mobileBoxBottom = hasBuybar ? "150px" : "86px";
   var style = document.createElement("style");
   style.textContent = [
-    ".pf-lc-btn{position:fixed;right:20px;bottom:20px;z-index:2147483000;width:54px;height:54px;border-radius:50%;border:none;cursor:pointer;background:" + accent + ";color:#fff;font-size:22px;box-shadow:0 8px 24px rgba(15,23,42,.24);display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif}",
-    ".pf-lc-box{position:fixed;right:20px;bottom:86px;z-index:2147483000;width:340px;max-width:calc(100vw - 32px);height:460px;max-height:calc(100vh - 110px);background:#fff;border-radius:14px;box-shadow:0 16px 40px rgba(15,23,42,.22);border:1px solid #e2e8f0;display:none;flex-direction:column;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;color:#0f172a}",
+    ".pf-lc-btn{position:fixed;right:20px;bottom:20px;z-index:2147483000;width:54px;height:54px;border-radius:50%;border:none;cursor:pointer;background:" + accent + ";color:" + accentInk + ";font-size:22px;box-shadow:0 8px 24px rgba(15,23,42,.32);display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,sans-serif}",
+    ".pf-lc-box{position:fixed;right:20px;bottom:86px;z-index:2147483000;width:350px;max-width:calc(100vw - 32px);height:480px;max-height:calc(100vh - 110px);background:#fff;border-radius:14px;box-shadow:0 16px 40px rgba(15,23,42,.28);border:1px solid #e2e8f0;display:none;flex-direction:column;overflow:hidden;font-family:system-ui,-apple-system,sans-serif;color:#0f172a}",
     "@media(max-width:900px){.pf-lc-btn{right:14px;bottom:" + mobileBottom + ";width:48px;height:48px;font-size:20px}.pf-lc-box{right:14px;bottom:" + mobileBoxBottom + ";max-height:calc(100vh - 180px)}}",
     ".pf-lc-box.open{display:flex}",
-    ".pf-lc-hdr{background:" + accent + ";color:#fff;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;font-weight:600;font-size:14px}",
-    ".pf-lc-close{background:transparent;border:none;color:#fff;font-size:18px;cursor:pointer;line-height:1}",
+    ".pf-lc-hdr{background:" + accent + ";color:" + accentInk + ";padding:12px 14px;display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:14px}",
+    ".pf-lc-sub{font-size:11px;font-weight:500;opacity:.82;margin-top:2px}",
+    ".pf-lc-close{background:transparent;border:none;color:" + accentInk + ";font-size:20px;cursor:pointer;line-height:1;padding:0 2px}",
+    ".pf-lc-pre{flex:1;padding:18px 16px;background:#f8fafc;display:flex;flex-direction:column;gap:12px;overflow-y:auto}",
+    ".pf-lc-pre h4{margin:0;font-size:15px;color:#0f172a}",
+    ".pf-lc-pre p{margin:0;font-size:12.5px;color:#475569;line-height:1.5}",
+    ".pf-lc-field{display:flex;flex-direction:column;gap:5px;font-size:12px;font-weight:600;color:#334155}",
+    ".pf-lc-field input{border:1px solid #cbd5e1;border-radius:8px;padding:9px 11px;font-size:13px;outline:none;background:#fff;color:#0f172a}",
+    ".pf-lc-field input:focus{border-color:" + accent + "}",
+    ".pf-lc-err{color:#dc2626;font-size:12px;min-height:16px}",
+    ".pf-lc-start{border:none;border-radius:9px;background:" + accent + ";color:" + accentInk + ";padding:10px 14px;font-size:13.5px;font-weight:700;cursor:pointer}",
+    ".pf-lc-start:disabled{opacity:.6;cursor:wait}",
     ".pf-lc-list{flex:1;overflow-y:auto;padding:12px;background:#f8fafc;display:flex;flex-direction:column;gap:8px}",
     ".pf-lc-msg{max-width:82%;padding:8px 11px;border-radius:10px;font-size:13px;line-height:1.45;word-break:break-word;white-space:pre-wrap}",
-    ".pf-lc-msg.in{align-self:flex-end;background:" + accent + ";color:#fff;border-bottom-right-radius:3px}",
+    ".pf-lc-msg.in{align-self:flex-end;background:" + accent + ";color:" + accentInk + ";border-bottom-right-radius:3px}",
     ".pf-lc-msg.out{align-self:flex-start;background:#fff;color:#0f172a;border:1px solid #e2e8f0;border-bottom-left-radius:3px}",
-    ".pf-lc-meta{font-size:11px;opacity:.65;margin-top:3px}",
+    ".pf-lc-meta{font-size:11px;opacity:.68;margin-top:3px}",
     ".pf-lc-form{display:flex;gap:6px;padding:10px;border-top:1px solid #e2e8f0;background:#fff}",
     ".pf-lc-input{flex:1;border:1px solid #cbd5e1;border-radius:8px;padding:8px 10px;font-size:13px;outline:none}",
-    ".pf-lc-send{border:none;border-radius:8px;background:" + accent + ";color:#fff;padding:0 14px;font-size:13px;font-weight:600;cursor:pointer}",
-    ".pf-lc-empty{text-align:center;color:#64748b;font-size:12px;margin-top:24px}"
+    ".pf-lc-send{border:none;border-radius:8px;background:" + accent + ";color:" + accentInk + ";padding:0 14px;font-size:13px;font-weight:700;cursor:pointer}",
+    ".pf-lc-empty{text-align:center;color:#64748b;font-size:12px;margin-top:24px}",
+    ".pf-lc-hidden{display:none!important}"
   ].join("");
   root.appendChild(style);
 
@@ -452,7 +522,16 @@ const liveChatWidgetJS = `(function () {
 
   var box = document.createElement("div");
   box.className = "pf-lc-box";
-  box.innerHTML = '<div class="pf-lc-hdr"><span class="pf-lc-title"></span><button class="pf-lc-close" type="button">&times;</button></div>' +
+  box.innerHTML =
+    '<div class="pf-lc-hdr"><div><div class="pf-lc-title"></div><div class="pf-lc-sub"></div></div><button class="pf-lc-close" type="button">&times;</button></div>' +
+    '<form class="pf-lc-pre">' +
+      '<h4>' + (isZh ? '开始 24/7 在线客服' : 'Start 24/7 Live Support') + '</h4>' +
+      '<p>' + (isZh ? '请先填写联系邮箱，以便客服实时跟进或回复您的订单问题。' : 'Enter your email so our 24/7 desk can follow up & locate your order.') + '</p>' +
+      '<label class="pf-lc-field">' + (isZh ? '联系邮箱 *' : 'Your Email *') + '<input type="email" name="email" required placeholder="you@example.com" /></label>' +
+      '<label class="pf-lc-field">' + (isZh ? '昵称或订单号（选填）' : 'Name or Order No. (optional)') + '<input type="text" name="name" placeholder="' + (isZh ? '如 Alex 或 LW-2026...' : 'e.g. Alex or LW-2026...') + '" /></label>' +
+      '<div class="pf-lc-err"></div>' +
+      '<button class="pf-lc-start" type="submit">' + (isZh ? '进入在线对话 →' : 'Start Live Chat →') + '</button>' +
+    '</form>' +
     '<div class="pf-lc-list"><div class="pf-lc-empty"></div></div>' +
     '<form class="pf-lc-form"><input class="pf-lc-input" /><button class="pf-lc-send" type="submit"></button></form>';
   box.querySelector(".pf-lc-title").textContent = title;
@@ -463,10 +542,32 @@ const liveChatWidgetJS = `(function () {
   root.appendChild(btn);
   root.appendChild(box);
 
+  var subEl = box.querySelector(".pf-lc-sub");
+  var preEl = box.querySelector(".pf-lc-pre");
+  var preEmailEl = preEl.querySelector('input[name="email"]');
+  var preNameEl = preEl.querySelector('input[name="name"]');
+  var preErrEl = preEl.querySelector(".pf-lc-err");
+  var preBtnEl = preEl.querySelector(".pf-lc-start");
   var listEl = box.querySelector(".pf-lc-list");
   var formEl = box.querySelector(".pf-lc-form");
   var inputEl = box.querySelector(".pf-lc-input");
   var closeEl = box.querySelector(".pf-lc-close");
+
+  if (state.profile.email) preEmailEl.value = state.profile.email;
+  if (state.profile.name) preNameEl.value = state.profile.name;
+
+  function needsPreChat() {
+    return requireEmail && !validEmail(state.profile.email);
+  }
+
+  function syncModeUI() {
+    var gate = needsPreChat();
+    preEl.classList.toggle("pf-lc-hidden", !gate);
+    listEl.classList.toggle("pf-lc-hidden", gate);
+    formEl.classList.toggle("pf-lc-hidden", gate);
+    subEl.textContent = state.profile.email ? state.profile.email : (isZh ? "7×24 真人客服" : "24/7 Live Desk");
+  }
+  syncModeUI();
 
   function renderMessages() {
     listEl.innerHTML = "";
@@ -499,8 +600,10 @@ const liveChatWidgetJS = `(function () {
     var payload = {
       channelCode: channelCode,
       sessionToken: (state.session && state.session.sessionToken) || "",
-      visitorName: visitorName,
-      metadata: { pageUrl: window.location.href, pageTitle: document.title }
+      visitorName: state.profile.name || visitorName,
+      visitorEmail: state.profile.email || visitorEmail,
+      orderNo: state.profile.orderNo || "",
+      metadata: { pageUrl: window.location.href, pageTitle: document.title, email: state.profile.email || "" }
     };
     if (tenantId) payload.tenantId = parseInt(tenantId, 10) || 0;
     return fetch(apiBase + "/public/livechat/session", {
@@ -554,11 +657,44 @@ const liveChatWidgetJS = `(function () {
   function toggleOpen(force) {
     state.open = typeof force === "boolean" ? force : !state.open;
     box.classList.toggle("open", state.open);
+    syncModeUI();
     if (state.open) {
-      ensureSession().then(fetchMessages).then(startPolling).catch(function () {});
-      inputEl.focus();
+      if (needsPreChat()) {
+        preEmailEl.focus();
+      } else {
+        ensureSession().then(fetchMessages).then(startPolling).catch(function () {});
+        inputEl.focus();
+      }
     }
   }
+
+  preEl.addEventListener("submit", function (e) {
+    e.preventDefault();
+    preErrEl.textContent = "";
+    var em = (preEmailEl.value || "").trim().toLowerCase();
+    var nm = (preNameEl.value || "").trim();
+    if (!validEmail(em)) {
+      preErrEl.textContent = isZh ? "请输入有效的邮箱地址" : "Please enter a valid email address.";
+      preEmailEl.focus();
+      return;
+    }
+    state.profile.email = em;
+    state.profile.name = nm;
+    state.session = null;
+    try { localStorage.setItem(profileKey, JSON.stringify(state.profile)); } catch (err) {}
+    preBtnEl.disabled = true;
+    ensureSession().then(function () {
+      syncModeUI();
+      return fetchMessages();
+    }).then(function () {
+      startPolling();
+      inputEl.focus();
+    }).catch(function () {
+      preErrEl.textContent = isZh ? "连接客服失败，请稍后重试" : "Failed to connect. Please try again.";
+    }).finally(function () {
+      preBtnEl.disabled = false;
+    });
+  });
 
   btn.addEventListener("click", function () { toggleOpen(); });
   closeEl.addEventListener("click", function () { toggleOpen(false); });
@@ -574,6 +710,7 @@ const liveChatWidgetJS = `(function () {
   }
   formEl.addEventListener("submit", function (e) {
     e.preventDefault();
+    if (needsPreChat()) { syncModeUI(); preEmailEl.focus(); return; }
     var txt = (inputEl.value || "").trim();
     if (!txt) return;
     inputEl.value = "";

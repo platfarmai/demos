@@ -30,7 +30,7 @@ const (
 	DefaultCookieName = "pf_inertia_flash"
 
 	// DefaultPFUIHead injects PlatFarm's built-in pf-ui Web Components & Tailwind utility sheet.
-	DefaultPFUIHead = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css"><link rel="stylesheet" href="/platform/ui/v1/tw.css"><script type="module" src="/platform/ui/v1/pf-ui.js"></script>`
+	DefaultPFUIHead = `<link rel="stylesheet" href="/platform/ui/v1/pf-ui.css?v=20261209c"><link rel="stylesheet" href="/platform/ui/v1/tw.css?v=20261209c"><script type="module" src="/platform/ui/v1/pf-ui.js?v=20261209c"></script>`
 )
 
 // Props is an alias for map[string]any for concise Inertia page prop maps.

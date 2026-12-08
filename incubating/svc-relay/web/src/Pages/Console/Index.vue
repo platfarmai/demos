@@ -435,25 +435,25 @@ function formatTime(v) {
       </div>
 
       <!-- KPI Summary -->
-      <div class="grid grid-cols-1 md:grid-cols-4 gap-3 mb-4">
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">已启用渠道 / 总数</div>
-          <div class="text-[22px] font-bold">
+      <div class="pf-kpi-grid">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">已启用渠道 / 总数</div>
+          <div class="pf-kpi-value">
             <span class="text-emerald-600">{{ enabledChannelCount }}</span>
             <span class="text-[14px] pf-muted"> / {{ channels.length }}</span>
           </div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">进行中会话 (Open)</div>
-          <div class="text-[22px] font-bold text-blue-600">{{ openConvCount }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">进行中会话 (Open)</div>
+          <div class="pf-kpi-value text-blue-600">{{ openConvCount }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">入站转发规则</div>
-          <div class="text-[22px] font-bold">{{ rules.length }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">入站转发规则</div>
+          <div class="pf-kpi-value">{{ rules.length }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">最近转发成功 / 总记录</div>
-          <div class="text-[22px] font-bold">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">最近转发成功 / 总记录</div>
+          <div class="pf-kpi-value">
             <span class="text-emerald-600">{{ okForwardCount }}</span>
             <span class="text-[14px] pf-muted"> / {{ forwardLogs.length }}</span>
           </div>
@@ -461,16 +461,16 @@ function formatTime(v) {
       </div>
 
       <!-- Tabs -->
-      <div class="pf-toolbar mb-4 flex-wrap">
-        <pf-button :variant="tab === 'channels' ? 'primary' : 'default'" size="sm" @click="tab = 'channels'">
+      <div class="pf-tabs" role="tablist">
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'channels' }" @click="tab = 'channels'">
           1. 渠道接入与 LiveChat 嵌入 ({{ channels.length }})
-        </pf-button>
-        <pf-button :variant="tab === 'conversations' ? 'primary' : 'default'" size="sm" @click="tab = 'conversations'">
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'conversations' }" @click="tab = 'conversations'">
           2. 会话与消息检视 ({{ conversations.length }})
-        </pf-button>
-        <pf-button :variant="tab === 'rules' ? 'primary' : 'default'" size="sm" @click="tab = 'rules'">
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'rules' }" @click="tab = 'rules'">
           3. 转发规则与投递日志 ({{ rules.length }})
-        </pf-button>
+        </button>
       </div>
 
       <!-- Tab 1: Channels -->
@@ -519,7 +519,8 @@ function formatTime(v) {
 
         <div class="pf-card">
           <h3 class="m-0 mb-3 text-[15px] font-semibold">渠道列表</h3>
-          <table class="pf-table">
+          <div class="pf-table-scroll">
+            <table class="pf-table">
             <thead>
               <tr>
                 <th>编码 / 名称</th>
@@ -577,6 +578,7 @@ function formatTime(v) {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 
@@ -751,7 +753,8 @@ function formatTime(v) {
 
         <div class="pf-card">
           <h3 class="m-0 mb-3 text-[15px] font-semibold">转发规则列表</h3>
-          <table class="pf-table">
+          <div class="pf-table-scroll">
+            <table class="pf-table">
             <thead>
               <tr>
                 <th>名称 / 优先级</th>
@@ -790,11 +793,13 @@ function formatTime(v) {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
 
         <div class="pf-card">
           <h3 class="m-0 mb-3 text-[15px] font-semibold">最近转发投递日志 (Forward Logs)</h3>
-          <table class="pf-table">
+          <div class="pf-table-scroll">
+            <table class="pf-table">
             <thead>
               <tr>
                 <th>时间</th>
@@ -819,10 +824,11 @@ function formatTime(v) {
                   <pf-badge :tone="l.status === 'ok' ? 'ok' : 'danger'">{{ l.status }}</pf-badge>
                   <span class="ml-1 text-[12px]">{{ l.httpStatus || "-" }}</span>
                 </td>
-                <td class="text-[12px] text-red-600">{{ l.errorMsg || "-" }}</td>
+                <td class="text-[12px] text-rose-600">{{ l.errorMsg || "-" }}</td>
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
     </div>

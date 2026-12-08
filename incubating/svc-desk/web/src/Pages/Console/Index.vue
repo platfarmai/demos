@@ -542,15 +542,15 @@ async function saveQueue() {
 </script>
 
 <template>
-  <div class="min-h-screen bg-slate-50 text-slate-900">
+  <div>
     <pf-topbar
       title="全渠道客服与 SLA 履约工单台"
       subtitle="svc-desk · 座席技能路由 · AI Copilot · 交付凭证闸门 · 比例退款"
     >
       <div slot="actions" class="flex items-center gap-2">
-        <span class="text-xs text-slate-500">我的座席状态:</span>
+        <span class="text-xs pf-muted">我的座席状态:</span>
         <select
-          class="pf-select text-xs py-1 px-2"
+          class="w-40"
           :value="currentPresence"
           :disabled="busy"
           @change="updateMyPresence($event.target.value)"
@@ -560,50 +560,51 @@ async function saveQueue() {
           <option value="away">away · 离开</option>
           <option value="offline">offline · 离线</option>
         </select>
-        <pf-button variant="ghost" size="sm" @click="reloadAll">刷新</pf-button>
+        <pf-theme-toggle></pf-theme-toggle>
+        <pf-button variant="default" size="sm" @click="reloadAll">刷新</pf-button>
       </div>
     </pf-topbar>
 
-    <main class="max-w-7xl mx-auto p-6 space-y-5">
+    <div class="pf-container">
       <pf-alert v-if="notice" tone="ok">{{ notice }}</pf-alert>
       <pf-alert v-if="errorMsg" tone="danger">{{ errorMsg }}</pf-alert>
 
       <!-- KPI Summary -->
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">在线座席</div>
-          <div class="text-2xl font-semibold mt-1">{{ onlineAgentsCount }} / {{ agents.length }}</div>
+      <div class="pf-kpi-grid">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">在线座席</div>
+          <div class="pf-kpi-value text-emerald-600">{{ onlineAgentsCount }} / {{ agents.length }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">待认领抢单池</div>
-          <div class="text-2xl font-semibold mt-1">{{ poolConversationsCount }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">待认领抢单池</div>
+          <div class="pf-kpi-value text-amber-600">{{ poolConversationsCount }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">进行中履约工单</div>
-          <div class="text-2xl font-semibold mt-1">{{ activeTicketsCount }} / {{ tickets.length }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">进行中履约工单</div>
+          <div class="pf-kpi-value text-blue-600">{{ activeTicketsCount }} / {{ tickets.length }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">交付凭证闸门 (svc-config)</div>
-          <div class="mt-2 flex items-center gap-2">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">交付凭证闸门 (svc-config)</div>
+          <div class="mt-1 flex items-center gap-2">
             <pf-badge :tone="runtimeConfig.requireProofOnDeliver ? 'ok' : 'warn'">
               {{ runtimeConfig.requireProofOnDeliver ? "强制凭证" : "宽松模式" }}
             </pf-badge>
-            <span class="text-xs text-slate-500">{{ runtimeConfig.source || "env" }}</span>
+            <span class="text-xs pf-muted">{{ runtimeConfig.source || "env" }}</span>
           </div>
         </div>
       </div>
 
       <!-- Navigation Tabs -->
-      <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
-        <pf-button :variant="tab === 'inbox' ? 'primary' : 'ghost'" size="sm" @click="tab = 'inbox'">
+      <div class="pf-tabs" role="tablist">
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'inbox' }" @click="tab = 'inbox'">
           全渠道收件箱 ({{ conversations.length }})
-        </pf-button>
-        <pf-button :variant="tab === 'tickets' ? 'primary' : 'ghost'" size="sm" @click="tab = 'tickets'">
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'tickets' }" @click="tab = 'tickets'">
           SLA 履约工单 ({{ tickets.length }})
-        </pf-button>
-        <pf-button :variant="tab === 'setup' ? 'primary' : 'ghost'" size="sm" @click="tab = 'setup'">
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'setup' }" @click="tab = 'setup'">
           座席与路由队列 ({{ agents.length }} / {{ queues.length }})
-        </pf-button>
+        </button>
       </div>
 
       <!-- TAB 1: Omnichannel Inbox -->
@@ -797,8 +798,9 @@ async function saveQueue() {
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div class="lg:col-span-6 pf-card p-4 overflow-x-auto">
+          <div class="lg:col-span-6 pf-card p-4">
             <h2 class="font-semibold text-sm mb-3">工单列表</h2>
+            <div class="pf-table-scroll">
             <table class="pf-table w-full text-xs">
               <thead>
                 <tr>
@@ -829,6 +831,7 @@ async function saveQueue() {
                 </tr>
               </tbody>
             </table>
+            </div>
           </div>
 
           <div class="lg:col-span-6 pf-card p-4 space-y-4">
@@ -966,6 +969,7 @@ async function saveQueue() {
           </div>
           <pf-button size="sm" variant="primary" :disabled="busy" @click="saveAgent">新增 / 更新座席</pf-button>
 
+          <div class="pf-table-scroll">
           <table class="pf-table w-full text-xs">
             <thead>
               <tr>
@@ -984,6 +988,7 @@ async function saveQueue() {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
 
         <div class="pf-card p-4 space-y-4">
@@ -1020,6 +1025,7 @@ async function saveQueue() {
           </label>
           <pf-button size="sm" variant="primary" :disabled="busy" @click="saveQueue">创建路由队列</pf-button>
 
+          <div class="pf-table-scroll">
           <table class="pf-table w-full text-xs">
             <thead>
               <tr>
@@ -1038,8 +1044,9 @@ async function saveQueue() {
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </section>
-    </main>
+    </div>
   </div>
 </template>

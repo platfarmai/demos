@@ -383,90 +383,75 @@ function statusTone(st) {
 </script>
 
 <template>
-  <div class="min-h-screen bg-slate-50 text-slate-900">
+  <div>
     <pf-topbar title="推广裂变与分佣邀请中心 · svc-affiliate">
       <div class="flex items-center gap-2 text-xs">
-        <pf-badge :tone="capabilities?.billingAvailable ? 'success' : 'neutral'">
+        <pf-badge :tone="capabilities?.billingAvailable ? 'ok' : 'default'">
           svc-billing: {{ capabilities?.billingAvailable ? "金币直充就绪" : "本地账本降级" }}
         </pf-badge>
-        <pf-badge :tone="capabilities?.lotteryAvailable ? 'success' : 'neutral'">
+        <pf-badge :tone="capabilities?.lotteryAvailable ? 'ok' : 'default'">
           svc-lottery: {{ capabilities?.lotteryAvailable ? "抽奖券联动就绪" : "未安装·优雅降级" }}
         </pf-badge>
         <pf-badge tone="info">
           租户 #{{ auth?.tenantId || 1 }} · {{ auth?.username || "user" }}
         </pf-badge>
-        <pf-button size="sm" variant="secondary" :disabled="busy" @click="reloadAll">
+        <pf-theme-toggle></pf-theme-toggle>
+        <pf-button size="sm" variant="default" :disabled="busy" @click="reloadAll">
           刷新数据
         </pf-button>
       </div>
     </pf-topbar>
 
-    <main class="max-w-7xl mx-auto px-4 py-6 space-y-5">
-      <pf-alert v-if="notice" tone="success">{{ notice }}</pf-alert>
+    <div class="pf-container">
+      <pf-alert v-if="notice" tone="ok">{{ notice }}</pf-alert>
       <pf-alert v-if="errorMsg" tone="danger">{{ errorMsg }}</pf-alert>
 
       <!-- KPI Overview -->
-      <div class="grid grid-cols-2 md:grid-cols-6 gap-3">
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">推广点击量</div>
-          <div class="text-2xl font-bold mt-1">{{ kpiTotals.clicks }}</div>
+      <div class="pf-kpi-grid">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">推广点击量</div>
+          <div class="pf-kpi-value">{{ kpiTotals.clicks }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">有效邀请注册</div>
-          <div class="text-2xl font-bold mt-1 text-indigo-600">{{ kpiTotals.referrals }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">有效邀请注册</div>
+          <div class="pf-kpi-value text-blue-600">{{ kpiTotals.referrals }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">分佣转化订单</div>
-          <div class="text-2xl font-bold mt-1 text-emerald-600">{{ kpiTotals.orders }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">分佣转化订单</div>
+          <div class="pf-kpi-value text-emerald-600">{{ kpiTotals.orders }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">已结算总金币</div>
-          <div class="text-2xl font-bold mt-1 text-amber-600">{{ kpiTotals.coins }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">已结算总金币</div>
+          <div class="pf-kpi-value text-amber-600">{{ kpiTotals.coins }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">已发放抽奖次数</div>
-          <div class="text-2xl font-bold mt-1 text-purple-600">{{ kpiTotals.draws }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">已发放抽奖次数</div>
+          <div class="pf-kpi-value text-purple-600">{{ kpiTotals.draws }}</div>
         </div>
-        <div class="pf-card p-4">
-          <div class="text-xs text-slate-500">待结算 / 防刷拦截</div>
-          <div class="text-2xl font-bold mt-1">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">待结算 / 防刷拦截</div>
+          <div class="pf-kpi-value">
             <span class="text-amber-600">{{ kpiTotals.pendingRewards }}</span>
-            <span class="text-slate-300 mx-1">/</span>
+            <span class="pf-muted mx-1">/</span>
             <span class="text-rose-600">{{ kpiTotals.fraudCount }}</span>
           </div>
         </div>
       </div>
 
       <!-- Navigation Tabs -->
-      <div class="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
-        <pf-button
-          :variant="tab === 'my' ? 'primary' : 'secondary'"
-          size="sm"
-          @click="tab = 'my'"
-        >
+      <div class="pf-tabs" role="tablist">
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'my' }" @click="tab = 'my'">
           我的推广主页
-        </pf-button>
-        <pf-button
-          :variant="tab === 'program' ? 'primary' : 'secondary'"
-          size="sm"
-          @click="tab = 'program'"
-        >
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'program' }" @click="tab = 'program'">
           分佣与防刷规则
-        </pf-button>
-        <pf-button
-          :variant="tab === 'promoters' ? 'primary' : 'secondary'"
-          size="sm"
-          @click="tab = 'promoters'"
-        >
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'promoters' }" @click="tab = 'promoters'">
           推广员与归因审计
-        </pf-button>
-        <pf-button
-          :variant="tab === 'rewards' ? 'primary' : 'secondary'"
-          size="sm"
-          @click="tab = 'rewards'"
-        >
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'rewards' }" @click="tab = 'rewards'">
           奖励结算与联调演练
-        </pf-button>
+        </button>
       </div>
 
       <!-- TAB 1: My Promoter Self-Service -->
@@ -525,26 +510,26 @@ function statusTone(st) {
             </div>
           </div>
 
-          <div v-if="myProfile" class="grid grid-cols-2 md:grid-cols-5 gap-3 pt-2">
-            <div class="p-3 rounded border border-slate-200 bg-white">
-              <div class="text-xs text-slate-500">我的点击</div>
-              <div class="text-xl font-semibold mt-0.5">{{ myProfile.clicks_count }}</div>
+          <div v-if="myProfile" class="pf-kpi-grid pt-2">
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">我的点击</div>
+              <div class="pf-kpi-value text-xl">{{ myProfile.clicks_count }}</div>
             </div>
-            <div class="p-3 rounded border border-slate-200 bg-white">
-              <div class="text-xs text-slate-500">我的受邀人数</div>
-              <div class="text-xl font-semibold mt-0.5">{{ myProfile.referrals_count }}</div>
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">我的受邀人数</div>
+              <div class="pf-kpi-value text-xl">{{ myProfile.referrals_count }}</div>
             </div>
-            <div class="p-3 rounded border border-slate-200 bg-white">
-              <div class="text-xs text-slate-500">转化订单数</div>
-              <div class="text-xl font-semibold mt-0.5">{{ myProfile.orders_count }}</div>
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">转化订单数</div>
+              <div class="pf-kpi-value text-xl">{{ myProfile.orders_count }}</div>
             </div>
-            <div class="p-3 rounded border border-slate-200 bg-white">
-              <div class="text-xs text-slate-500">累计获赠金币</div>
-              <div class="text-xl font-semibold mt-0.5 text-amber-600">{{ myProfile.total_coins_earned }}</div>
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">累计获赠金币</div>
+              <div class="pf-kpi-value text-xl text-amber-600">{{ myProfile.total_coins_earned }}</div>
             </div>
-            <div class="p-3 rounded border border-slate-200 bg-white">
-              <div class="text-xs text-slate-500">累计获赠抽奖券</div>
-              <div class="text-xl font-semibold mt-0.5 text-purple-600">{{ myProfile.total_draws_earned }}</div>
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">累计获赠抽奖券</div>
+              <div class="pf-kpi-value text-xl text-purple-600">{{ myProfile.total_draws_earned }}</div>
             </div>
           </div>
         </div>
@@ -718,7 +703,7 @@ function statusTone(st) {
       <section v-if="tab === 'promoters'" class="space-y-5">
         <div class="pf-card p-5 space-y-3">
           <h2 class="text-base font-semibold">推广员排行榜 (`affiliate_promoters`)</h2>
-          <div class="overflow-x-auto">
+          <div class="pf-table-scroll">
             <table class="pf-table w-full text-sm">
               <thead>
                 <tr>
@@ -776,7 +761,7 @@ function statusTone(st) {
               </p>
             </div>
           </div>
-          <div class="overflow-x-auto">
+          <div class="pf-table-scroll">
             <table class="pf-table w-full text-sm">
               <thead>
                 <tr>
@@ -932,7 +917,7 @@ function statusTone(st) {
             </pf-button>
           </div>
 
-          <div class="overflow-x-auto">
+          <div class="pf-table-scroll">
             <table class="pf-table w-full text-sm">
               <thead>
                 <tr>
@@ -1013,6 +998,6 @@ function statusTone(st) {
           </div>
         </div>
       </section>
-    </main>
+    </div>
   </div>
 </template>

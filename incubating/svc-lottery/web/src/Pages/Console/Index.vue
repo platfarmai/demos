@@ -509,21 +509,21 @@ Content-Type: application/json
       <pf-alert v-if="notice" tone="ok" class="mb-4">{{ notice }}</pf-alert>
 
       <!-- Summary Metrics -->
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">抽奖活动数 (租户 #{{ auth.tenantId || 1 }})</div>
-          <div class="text-[22px] font-bold">{{ campaigns.length }}</div>
+      <div class="pf-kpi-grid">
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">抽奖活动数 (租户 #{{ auth.tenantId || 1 }})</div>
+          <div class="pf-kpi-value">{{ campaigns.length }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">累计抽奖流水</div>
-          <div class="text-[22px] font-bold">{{ totalDrawsCount }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">累计抽奖流水</div>
+          <div class="pf-kpi-value">{{ totalDrawsCount }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">待核销卡券/道具 (pending_claim)</div>
-          <div class="text-[22px] font-bold text-amber-600">{{ totalPendingClaims }}</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">待核销卡券/道具 (pending_claim)</div>
+          <div class="pf-kpi-value text-amber-600">{{ totalPendingClaims }}</div>
         </div>
-        <div class="pf-card">
-          <div class="pf-muted text-[12px]">金币底座联动 (svc-billing)</div>
+        <div class="pf-kpi">
+          <div class="pf-kpi-label">金币底座联动 (svc-billing)</div>
           <div class="mt-1 flex items-center gap-2">
             <pf-badge :tone="capabilities.billing ? 'ok' : 'warn'">
               {{ capabilities.billing ? "已连接 svc-billing" : "独立降级模式" }}
@@ -533,35 +533,39 @@ Content-Type: application/json
       </div>
 
       <!-- Navigation Tabs -->
-      <div class="flex flex-wrap gap-2 mb-4">
-        <pf-button
-          size="sm"
-          :variant="tab === 'campaigns' ? 'primary' : 'default'"
+      <div class="pf-tabs" role="tablist">
+        <button
+          type="button"
+          class="pf-tab"
+          :class="{ 'is-active': tab === 'campaigns' }"
           @click="tab = 'campaigns'"
         >
           活动与加权奖池 ({{ campaigns.length }})
-        </pf-button>
-        <pf-button
-          size="sm"
-          :variant="tab === 'grant' ? 'primary' : 'default'"
+        </button>
+        <button
+          type="button"
+          class="pf-tab"
+          :class="{ 'is-active': tab === 'grant' }"
           @click="tab = 'grant'"
         >
           跨插件发券与试抽调试
-        </pf-button>
-        <pf-button
-          size="sm"
-          :variant="tab === 'draws' ? 'primary' : 'default'"
+        </button>
+        <button
+          type="button"
+          class="pf-tab"
+          :class="{ 'is-active': tab === 'draws' }"
           @click="tab = 'draws'"
         >
           中奖流水与卡券核销 ({{ drawList.length }})
-        </pf-button>
-        <pf-button
-          size="sm"
-          :variant="tab === 'docs' ? 'primary' : 'default'"
+        </button>
+        <button
+          type="button"
+          class="pf-tab"
+          :class="{ 'is-active': tab === 'docs' }"
           @click="tab = 'docs'"
         >
           前台接入与联动契约
-        </pf-button>
+        </button>
       </div>
 
       <!-- TAB 1: Campaigns & Weighted Prize Pool -->
@@ -671,7 +675,7 @@ Content-Type: application/json
             </div>
           </div>
 
-          <div class="overflow-x-auto">
+          <div class="pf-table-scroll">
             <table class="pf-table w-full text-[13px]">
               <thead>
                 <tr>
@@ -907,7 +911,7 @@ Content-Type: application/json
 
         <div class="pf-card">
           <h3 class="font-semibold text-[15px] mb-3">最近抽奖券发放审计流水</h3>
-          <div class="overflow-x-auto">
+          <div class="pf-table-scroll">
             <table class="pf-table w-full text-[13px]">
               <thead>
                 <tr>
@@ -981,8 +985,9 @@ Content-Type: application/json
           </form>
         </div>
 
-        <div class="pf-card overflow-x-auto">
-          <table class="pf-table w-full text-[13px]">
+        <div class="pf-card">
+          <div class="pf-table-scroll">
+            <table class="pf-table w-full text-[13px]">
             <thead>
               <tr>
                 <th>抽奖单号</th>
@@ -1051,6 +1056,7 @@ Content-Type: application/json
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 
