@@ -306,9 +306,11 @@ type ConversionPayload struct {
 // ConversionInput accepts incoming browser/server JSON payloads (both snake_case and camelCase friendly).
 // Raw Email / Phone / UserRef are hashed immediately in NormalizeConversionInput and never stored.
 type ConversionInput struct {
-	SiteKey    string `json:"site_key"`
-	SiteKeyAlt string `json:"siteKey"`
-	Kind       string `json:"kind"`
+	TenantID      *int   `json:"tenant_id"`
+	TenantIDCamel *int   `json:"tenantId"`
+	SiteKey       string `json:"site_key"`
+	SiteKeyAlt    string `json:"siteKey"`
+	Kind          string `json:"kind"`
 
 	// URL fields (used by unified /public/ingest when kind == "url" or urls is non-empty)
 	URL      string   `json:"url"`

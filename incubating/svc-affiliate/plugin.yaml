@@ -6,7 +6,7 @@
 #   4. 松耦合生态协同：金币通过底座 svc-billing (BillingTopup) 幂等入账，抽奖券通过 svc-lottery (/api/lottery/tickets/grant) 幂等发放（未安装 svc-lottery 时自动优雅降级）。
 manifest: v1
 id: svc-affiliate
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 

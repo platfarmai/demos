@@ -844,6 +844,7 @@ func (s *server) handleDraw(c *gin.Context) {
 		UserID:       userID,
 		Username:     claims.Username,
 		PayWithCoins: payWithCoins,
+		RequestID:    strings.TrimSpace(c.GetHeader("X-Request-Id")),
 	})
 	if err != nil {
 		switch {

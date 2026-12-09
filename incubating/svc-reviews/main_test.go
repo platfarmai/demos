@@ -780,3 +780,193 @@ func TestMultiTenantIsolationRBACAndSSRF(t *testing.T) {
 		}
 	}
 }
+
+// 4. Batch 2 Verification:
+//   - [C-04] Guest review (buyer_user_id <= 0) skips personal coin & lottery disbursement with note "guest review (no buyer_user_id)";
+//     verified buyer review with empty lottery_campaign_code sends source="reviews", source_ref=ExternalReviewID, and omits campaign_code.
+//   - [M-06] OBO CallerScopes isolation.
+//   - [H-06] Pure service token JSON body tenant_id / tenantId override on POST /api/reviews/invitations.
+func TestGuestReviewSkipLotteryGrantContractAndBodyTenantOverride(t *testing.T) {
+	priv := setupTestEnv(t)
+	t30Admin := mintUserJWT(t, priv, 1, "admin30", "admin", 30)
+	t10Admin := mintUserJWT(t, priv, 2, "admin10", "admin", 10)
+	pureInviteSvc := mintServiceJWT(t, priv, "svc-pay", 0, "reviews.invite")
+	readOnlySvc := mintServiceJWT(t, priv, "svc-mesh", 0, "reviews.read")
+
+	tokWithScopes := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss":       "pf-auth",
+		"aud":       "platfarm",
+		"tokenType": "access",
+		"userId":    1,
+		"username":  "admin30",
+		"role":      "admin",
+		"tenantId":  30,
+		"scopes":    []string{"reviews.admin", "reviews.invite"},
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	adminWithScopesJWT, err := tokWithScopes.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu           sync.Mutex
+		billingCalls []pfclient.LedgerMutationRequest
+		lotteryCalls []map[string]any
+	)
+	strictCluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/api/billing/topup":
+			var req pfclient.LedgerMutationRequest
+			_ = json.Unmarshal(raw, &req)
+			mu.Lock()
+			billingCalls = append(billingCalls, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"tenantId":30,"balance":100,"entryId":1}`))
+		case "/api/lottery/tickets/grant":
+			var req map[string]any
+			_ = json.Unmarshal(raw, &req)
+			if req["source"] != "reviews" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid source"}`))
+				return
+			}
+			if _, hasCamp := req["campaign_code"]; hasCamp {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"unexpected fallback campaign_code"}`))
+				return
+			}
+			mu.Lock()
+			lotteryCalls = append(lotteryCalls, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"granted":1}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer strictCluster.Close()
+
+	pfc := pfclient.New(pfclient.Config{
+		GatewayURL:  strictCluster.URL,
+		StaticToken: "svc-reviews-tok",
+		HTTPClient:  strictCluster.Client(),
+	})
+	srv := newTestReviewsServer(t, pfc)
+	router := srv.router()
+
+	// [M-06] OBO CallerScopes lacking reviews.admin MUST fail 403 even if user token carries reviews.admin
+	oboRec := doJSONReq(t, router, http.MethodPost, "/api/reviews/units", readOnlySvc, map[string]any{
+		"site_key": "blocked",
+		"name":     "Blocked",
+		"domain":   "blocked.example.com",
+	}, [2]string{"X-PF-User-Token", adminWithScopesJWT})
+	if oboRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OBO CallerScopes lacks reviews.admin, got %d", oboRec.Code)
+	}
+
+	// Create unit in Tenant 30 WITHOUT lottery_campaign_code
+	cRec := doJSONReq(t, router, http.MethodPost, "/api/reviews/units", t30Admin, map[string]any{
+		"site_key":           "mmom",
+		"name":               "MMOM",
+		"domain":             "www.mmom.com",
+		"auto_email_enabled": false,
+		"reward_enabled":     true,
+		"reward_min_stars":   1,
+		"reward_coins":       100,
+		"reward_draws":       2,
+	})
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create unit failed: %d %s", cRec.Code, cRec.Body.String())
+	}
+	var unitOut struct {
+		WebhookSecret string `json:"webhook_secret"`
+	}
+	_ = json.Unmarshal(cRec.Body.Bytes(), &unitOut)
+
+	// [H-06] Tenant 10 admin passing body tenant_id=30 MUST be rejected with 403
+	crossInv := doJSONReq(t, router, http.MethodPost, "/api/reviews/invitations", t10Admin, map[string]any{
+		"tenant_id": 30,
+		"site_key":  "mmom",
+		"order_no":  "ORD-CROSS-1",
+	})
+	if crossInv.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on cross-tenant body tenant_id override by tenant admin, got %d", crossInv.Code)
+	}
+
+	// [H-06] Pure service token creates guest order invitation (buyer_user_id=0) & member order invitation (buyer_user_id=99) in Tenant 30 via body tenant_id
+	guestInv := doJSONReq(t, router, http.MethodPost, "/api/reviews/invitations", pureInviteSvc, map[string]any{
+		"tenant_id":     30,
+		"site_key":      "mmom",
+		"order_no":      "ORD-GUEST-0",
+		"buyer_user_id": 0,
+	})
+	if guestInv.Code != http.StatusCreated {
+		t.Fatalf("guest invitation with body tenant_id=30 failed: %d %s", guestInv.Code, guestInv.Body.String())
+	}
+	memberInv := doJSONReq(t, router, http.MethodPost, "/api/reviews/invitations", pureInviteSvc, map[string]any{
+		"tenantId":      30,
+		"site_key":      "mmom",
+		"order_no":      "ORD-MEMBER-99",
+		"buyer_user_id": 99,
+	})
+	if memberInv.Code != http.StatusCreated {
+		t.Fatalf("member invitation with body tenantId=30 failed: %d %s", memberInv.Code, memberInv.Body.String())
+	}
+
+	// 1) Guest webhook review -> skips billing & lottery cleanly, records "guest review (no buyer_user_id)"
+	whGuest := doJSONReq(t, router, http.MethodPost, "/api/reviews/public/webhook/mmom?tenantId=30", "", map[string]any{
+		"id":          "rev_guest_001",
+		"stars":       5,
+		"title":       "Great guest checkout",
+		"text":        "Fast delivery",
+		"referenceId": "ORD-GUEST-0",
+		"isVerified":  true,
+	}, [2]string{"X-TP-Webhook-Token", unitOut.WebhookSecret})
+	if whGuest.Code != http.StatusOK {
+		t.Fatalf("guest webhook failed: %d %s", whGuest.Code, whGuest.Body.String())
+	}
+	var guestItem ReviewItem
+	if err := srv.db.Where("tenant_id = ? AND external_review_id = ?", 30, "rev_guest_001").First(&guestItem).Error; err != nil {
+		t.Fatal(err)
+	}
+	if guestItem.RewardNote != "guest review (no buyer_user_id)" || guestItem.CoinRewarded || guestItem.DrawRewarded {
+		t.Fatalf("expected guest review note and zero rewards, got %+v", guestItem)
+	}
+	mu.Lock()
+	if len(billingCalls) != 0 || len(lotteryCalls) != 0 {
+		mu.Unlock()
+		t.Fatalf("guest review with buyer_user_id=0 MUST NOT call billing or lottery, got %d / %d", len(billingCalls), len(lotteryCalls))
+	}
+	mu.Unlock()
+
+	// 2) Member webhook review -> rewards coins & lottery tickets with source="reviews", source_ref="rev_member_099", omitted campaign_code!
+	whMember := doJSONReq(t, router, http.MethodPost, "/api/reviews/public/webhook/mmom?tenantId=30", "", map[string]any{
+		"id":          "rev_member_099",
+		"stars":       5,
+		"title":       "Awesome member order",
+		"text":        "Instant!",
+		"referenceId": "ORD-MEMBER-99",
+		"isVerified":  true,
+	}, [2]string{"X-TP-Webhook-Token", unitOut.WebhookSecret})
+	if whMember.Code != http.StatusOK {
+		t.Fatalf("member webhook failed: %d %s", whMember.Code, whMember.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(billingCalls) != 1 || len(lotteryCalls) != 1 {
+		t.Fatalf("expected 1 billing & 1 lottery call for member review, got %d / %d", len(billingCalls), len(lotteryCalls))
+	}
+	lc := lotteryCalls[0]
+	if lc["source"] != "reviews" || lc["source_ref"] != "rev_member_099" || lc["sourceRef"] != "rev_member_099" {
+		t.Fatalf("unexpected lottery source/source_ref: %+v", lc)
+	}
+	if _, hasCamp := lc["campaign_code"]; hasCamp {
+		t.Fatalf("expected campaign_code omitted when unit.LotteryCampaignCode is empty: %+v", lc)
+	}
+	if _, hasCampC := lc["campaignCode"]; hasCampC {
+		t.Fatalf("expected campaignCode omitted when unit.LotteryCampaignCode is empty: %+v", lc)
+	}
+}

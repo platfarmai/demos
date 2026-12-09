@@ -863,6 +863,153 @@ func TestAllPlatformCanonicalizersScoutFallbackAndSyncRecovery(t *testing.T) {
 	}
 }
 
+// 5. Batch 2 Verification:
+//   - [C-04] svc-bounty -> svc-lottery /tickets/grant sends source="bounty", source_ref=subNo,
+//     and OMITS campaign_code when lottery_campaign_code is empty (never falling back to camp.Code!).
+//   - [M-06] OBO CallerScopes isolation (user token scopes cannot bypass under-scoped CallerSvc).
+//   - [H-06] Pure service token JSON body tenant_id / tenantId override on POST /submissions and POST /submissions/review.
+func TestLotteryGrantContractCallerScopesAndBodyTenantOverride(t *testing.T) {
+	priv := setupBountyTestEnv(t)
+	t2Admin := mintJWT(t, priv, 20, "t2_admin", "admin", 2)
+	t1Admin := mintJWT(t, priv, 10, "t1_admin", "admin", 1)
+	pureSvcTok := mintServiceJWT(t, priv, "svc-mesh", []string{"bounty.submit", "bounty.review", "bounty.read"})
+	readOnlySvcTok := mintServiceJWT(t, priv, "svc-mesh", []string{"bounty.read"})
+
+	// Mint an access token that ALSO carries bounty.admin in its own scopes to verify M-06 OBO isolation
+	tokWithScopes := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss":       "pf-auth",
+		"aud":       "platfarm",
+		"tokenType": "access",
+		"userId":    10,
+		"username":  "t1_admin",
+		"role":      "admin",
+		"tenantId":  1,
+		"scopes":    []string{"bounty.admin", "bounty.review"},
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	adminWithScopesJWT, err := tokWithScopes.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu             sync.Mutex
+		grantPayloads  []map[string]any
+	)
+	strictLotteryGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch r.URL.Path {
+		case "/api/billing/topup":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"tenantId":2,"balance":100,"entryId":1}`))
+		case "/api/lottery/tickets/grant":
+			var req map[string]any
+			_ = json.Unmarshal(raw, &req)
+			// Strictly enforce svc-lottery contract: source must be "bounty" and campaign_code must NOT be "bounty-no-wheel"!
+			if req["source"] != "bounty" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid source"}`))
+				return
+			}
+			if _, hasCamp := req["campaign_code"]; hasCamp {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"campaign not found"}`))
+				return
+			}
+			mu.Lock()
+			grantPayloads = append(grantPayloads, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"campaign_code":"tenant2-default-wheel","granted":2}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"no route matched with those values"}`))
+		}
+	}))
+	defer strictLotteryGW.Close()
+
+	pfc := pfclient.New(pfclient.Config{GatewayURL: strictLotteryGW.URL, StaticToken: pureSvcTok})
+	srv := newTestBountyServer(t, pfc, nil)
+	r := srv.router()
+
+	// [M-06] OBO call where CallerSvc only has bounty.read MUST fail 403 on POST /campaigns even if user token has bounty.admin!
+	oboRec := doReq(t, r, http.MethodPost, "/api/bounty/campaigns", readOnlySvcTok, map[string]any{
+		"code":  "blocked-camp",
+		"title": "Should Fail",
+	}, [2]string{"X-PF-User-Token", adminWithScopesJWT})
+	if oboRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OBO CallerScopes lacks bounty.admin, got %d: %s", oboRec.Code, oboRec.Body.String())
+	}
+
+	// Create campaign in Tenant 2 WITHOUT lottery_campaign_code
+	campRec := doReq(t, r, http.MethodPost, "/api/bounty/campaigns", t2Admin, map[string]any{
+		"code":              "bounty-no-wheel",
+		"title":             "Tenant 2 Bounty Without Explicit Wheel Code",
+		"require_claim_tag": false,
+		"tiers": []map[string]any{
+			{"tier_id": "t1", "label": "Starter", "min_likes": 10, "min_shares": 1, "reward_coins": 50, "reward_draws": 2},
+		},
+	})
+	if campRec.Code != http.StatusCreated {
+		t.Fatalf("create tenant 2 campaign failed: %d %s", campRec.Code, campRec.Body.String())
+	}
+
+	// [H-06] Tenant 1 admin attempting body tenant_id=2 override MUST be rejected with 403!
+	forbidCrossBody := doReq(t, r, http.MethodPost, "/api/bounty/submissions", t1Admin, map[string]any{
+		"tenant_id":     2,
+		"campaign_code": "bounty-no-wheel",
+		"video_url":     "https://www.youtube.com/watch?v=Tenant2Vid01",
+	})
+	if forbidCrossBody.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant 1 admin passes body tenant_id=2, got %d", forbidCrossBody.Code)
+	}
+
+	// [H-06] Pure service token creates submission in Tenant 2 using JSON body tenant_id=2 (no query param!)
+	subRec := doReq(t, r, http.MethodPost, "/api/bounty/submissions", pureSvcTok, map[string]any{
+		"tenant_id":     2,
+		"user_id":       505,
+		"username":      "creator505",
+		"campaign_code": "bounty-no-wheel",
+		"video_url":     "https://www.youtube.com/watch?v=Tenant2Vid01",
+	})
+	if subRec.Code != http.StatusCreated {
+		t.Fatalf("pure service token submission with body tenant_id=2 failed: %d %s", subRec.Code, subRec.Body.String())
+	}
+	subNo := decodeJSONMap(t, subRec)["submission"].(map[string]any)["sub_no"].(string)
+
+	// [H-06] & [C-04] Pure service token reviews submission in Tenant 2 via JSON body tenantId=2 -> triggers strict svc-lottery grant!
+	revRec := doReq(t, r, http.MethodPost, "/api/bounty/submissions/review", pureSvcTok, map[string]any{
+		"tenantId":     2,
+		"sub_no":       subNo,
+		"status":       "approved",
+		"likes_count":  20,
+		"shares_count": 3,
+	})
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("pure service token review with body tenantId=2 failed: %d %s", revRec.Code, revRec.Body.String())
+	}
+	p0 := decodeJSONMap(t, revRec)["submission"].(map[string]any)["payouts"].([]any)[0].(map[string]any)
+	if p0["lottery_synced"] != true {
+		t.Fatalf("expected lottery_synced=true against strict svc-lottery contract, got %+v", p0)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(grantPayloads) != 1 {
+		t.Fatalf("expected 1 lottery grant call, got %d", len(grantPayloads))
+	}
+	gp := grantPayloads[0]
+	if gp["source"] != "bounty" || gp["source_ref"] != subNo || gp["sourceRef"] != subNo {
+		t.Fatalf("unexpected grant source/source_ref: %+v", gp)
+	}
+	if _, hasCamp := gp["campaign_code"]; hasCamp {
+		t.Fatalf("expected campaign_code omitted when lottery_campaign_code is empty: %+v", gp)
+	}
+	if _, hasCampC := gp["campaignCode"]; hasCampC {
+		t.Fatalf("expected campaignCode omitted when lottery_campaign_code is empty: %+v", gp)
+	}
+}
+
 type atomicBool struct {
 	mu sync.Mutex
 	v  bool

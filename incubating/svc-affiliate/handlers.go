@@ -194,7 +194,7 @@ func (s *server) handleMe(c *gin.Context) {
 		}
 		shareCode := promoter.RefCode
 		if promoter.CustomSlug != "" {
-			shareCode = promoter.RefCode
+			shareCode = promoter.CustomSlug
 		}
 		shareParam = "?ref=" + shareCode
 

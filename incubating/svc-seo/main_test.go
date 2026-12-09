@@ -1192,3 +1192,161 @@ func TestCustomerSessionTimelineAndAIDiagnosis(t *testing.T) {
 		t.Fatalf("unexpected heuristic fallback diagnosis: %#v", heurOut)
 	}
 }
+
+// 6. Batch 2 Verification:
+//   - [C-06] role=="user" gets 403 on /api/seo/sites, /api/seo/sessions, and POST /api/seo/sessions/:id/analyze,
+//     while /api/seo/me returns 200 and /api/seo/console lazy props return empty lists!
+//     Also verify unscoped app token (403) and wrong-scoped service token (403).
+//   - [M-06] OBO CallerScopes isolation.
+//   - [H-06] ?tenant_id= query support & JSON body tenant_id / tenantId override for pure service tokens on POST /urls and POST /conversions.
+func TestSeoReadRBACUserConsoleGuardCallerScopesAndBodyTenantOverride(t *testing.T) {
+	priv := setupTestEnv(t)
+	t50Admin := mintUserJWT(t, priv, 1, "admin50", "admin", 50)
+	t50Oper := mintUserJWT(t, priv, 2, "oper50", "operator", 50)
+	t50User := mintUserJWT(t, priv, 3, "user50", "user", 50)
+	t60Admin := mintUserJWT(t, priv, 4, "admin60", "admin", 60)
+	superAdmin := mintUserJWT(t, priv, 99, "root", "admin", 0)
+
+	mintCustomJWT := func(claims jwt.MapClaims) string {
+		claims["iss"] = "pf-auth"
+		claims["aud"] = "platfarm"
+		claims["exp"] = time.Now().Add(time.Hour).Unix()
+		s, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	unscopedAppTok := mintCustomJWT(jwt.MapClaims{"tokenType": "app", "tenantId": 50})
+	wrongScopeSvcTok := mintCustomJWT(jwt.MapClaims{"tokenType": "service", "svc": "svc-other", "scopes": []string{"other.read"}})
+	purePushSvcTok := mintCustomJWT(jwt.MapClaims{"tokenType": "service", "svc": "svc-pay", "scopes": []string{"seo.push"}})
+	adminUserWithScopes := mintCustomJWT(jwt.MapClaims{
+		"tokenType": "access",
+		"userId":    1,
+		"username":  "admin50",
+		"role":      "admin",
+		"tenantId":  50,
+		"scopes":    []string{"seo.admin", "seo.read"},
+	})
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer upstream.Close()
+
+	srv := newTestSeoServer(t, nil)
+	srv.endpoints.IndexNowURL = upstream.URL + "/indexnow"
+	router := srv.router()
+
+	// Seed site + session in Tenant 50
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/seo/sites", t50Admin, map[string]any{
+		"siteKey":         "cf-50",
+		"name":            "CF 50",
+		"origins":         []string{"cf50.example.com"},
+		"indexnowEnabled": true,
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create site failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/seo/public/collect", "", map[string]any{
+		"event":      "page_view",
+		"event_id":   "evt-rbac-1",
+		"session_id": "sess_rbac_50",
+		"visitor_id": "vis_rbac_50",
+		"path":       "/gold",
+		"step_seq":   1,
+	}, [2]string{"Origin", "https://cf50.example.com"}); rec.Code != http.StatusAccepted {
+		t.Fatalf("collect failed: %d", rec.Code)
+	}
+
+	// 1) role=="user": /api/seo/me -> 200; /sites, /sessions, /sessions/:id/analyze, /deliveries -> 403!
+	if meRec := doJSONReq(t, router, http.MethodGet, "/api/seo/me", t50User, nil); meRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/seo/me for role=user, got %d: %s", meRec.Code, meRec.Body.String())
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/seo/sites"},
+		{http.MethodGet, "/api/seo/sessions"},
+		{http.MethodGet, "/api/seo/sessions/sess_rbac_50"},
+		{http.MethodPost, "/api/seo/sessions/sess_rbac_50/analyze"},
+		{http.MethodGet, "/api/seo/deliveries"},
+	} {
+		rec := doJSONReq(t, router, tc.method, tc.path, t50User, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for role=user on %s %s, got %d: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Operator CAN read sites, sessions, and analyze session (200)
+	if rec := doJSONReq(t, router, http.MethodGet, "/api/seo/sites", t50Oper, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for role=operator on GET /sites, got %d", rec.Code)
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/seo/sessions/sess_rbac_50/analyze", t50Oper, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for role=operator on POST /sessions/:id/analyze, got %d", rec.Code)
+	}
+
+	// Unscoped app token & wrong-scoped service token -> 403 on GET /api/seo/sites
+	if rec := doJSONReq(t, router, http.MethodGet, "/api/seo/sites", unscopedAppTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unscoped app token, got %d", rec.Code)
+	}
+	if rec := doJSONReq(t, router, http.MethodGet, "/api/seo/sites", wrongScopeSvcTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong-scoped service token, got %d", rec.Code)
+	}
+
+	// [M-06] OBO CallerScopes isolation: wrongScopeSvcTok + adminUserWithScopes -> 403!
+	if rec := doJSONReq(t, router, http.MethodGet, "/api/seo/sites", wrongScopeSvcTok, nil,
+		[2]string{"X-PF-User-Token", adminUserWithScopes}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OBO CallerScopes lacks seo.read, got %d", rec.Code)
+	}
+
+	// Console lazy props guard: role=="user" receives empty lists ([]), whereas admin sees tenant data!
+	userConsole := doJSONReq(t, router, http.MethodGet, "/api/seo/console", t50User, nil, [2]string{"X-Inertia", "true"})
+	if userConsole.Code != http.StatusOK {
+		t.Fatalf("expected 200 Inertia JSON on /console for authenticated user, got %d: %s", userConsole.Code, userConsole.Body.String())
+	}
+	var ucPage struct {
+		Props struct {
+			Sites      []any `json:"sites"`
+			Deliveries []any `json:"deliveries"`
+			Sessions   []any `json:"sessions"`
+		} `json:"props"`
+	}
+	if err := json.Unmarshal(userConsole.Body.Bytes(), &ucPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(ucPage.Props.Sites) != 0 || len(ucPage.Props.Deliveries) != 0 || len(ucPage.Props.Sessions) != 0 {
+		t.Fatalf("SECURITY LEAK: role=user console leaked tenant data: %+v", ucPage.Props)
+	}
+
+	// [H-06] ?tenant_id= snake_case query param works for superadmin
+	if rec := doJSONReq(t, router, http.MethodGet, "/api/seo/sites?tenant_id=50", superAdmin, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "cf-50") {
+		t.Fatalf("expected ?tenant_id=50 query override to succeed for superadmin, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// [H-06] Body tenant_id / tenantId override for pure service tokens on POST /urls and POST /conversions (and 403 for cross-tenant admin)
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/seo/urls", t60Admin, map[string]any{
+		"tenant_id": 50,
+		"site_key":  "cf-50",
+		"urls":      []string{"https://cf50.example.com/p1"},
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when tenant 60 admin passes body tenant_id=50, got %d", rec.Code)
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/seo/urls", purePushSvcTok, map[string]any{
+		"tenant_id": 50,
+		"site_key":  "cf-50",
+		"urls":      []string{"https://cf50.example.com/p1"},
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("pure service token POST /urls with body tenant_id=50 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/seo/conversions", purePushSvcTok, map[string]any{
+		"tenantId": 50,
+		"site_key": "cf-50",
+		"event":    "purchase",
+		"order_no": "ORD-SVC-50",
+		"value":    19.99,
+		"currency": "USD",
+	}); rec.Code != http.StatusOK {
+		t.Fatalf("pure service token POST /conversions with body tenantId=50 failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

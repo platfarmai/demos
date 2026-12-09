@@ -324,6 +324,14 @@ func hasAnyAffiliateScope(claims *pfauth.Claims, allowed ...string) bool {
 	return false
 }
 
+func hasCallerOnlyScope(claims *pfauth.Claims, allowed ...string) bool {
+	if claims == nil || len(claims.CallerScopes) == 0 {
+		return false
+	}
+	probe := &pfauth.Claims{Scopes: claims.CallerScopes}
+	return hasAnyAffiliateScope(probe, allowed...)
+}
+
 func requireAuth(c *gin.Context) (*pfauth.Claims, bool) {
 	claims, err := identity(c)
 	if err != nil || claims == nil {
@@ -345,7 +353,7 @@ func checkCallerScopes(c *gin.Context, claims *pfauth.Claims, requiredLabel stri
 		}
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyAffiliateScope(claims, allowed...) {
+		if !hasCallerOnlyScope(claims, allowed...) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller " + requiredLabel + " scope required"})
 			return false
 		}

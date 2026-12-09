@@ -266,7 +266,7 @@ func validatePrizeType(raw string) (string, error) {
 }
 
 func validateGrantSource(raw string) (string, error) {
-	v := strings.ToLower(strings.TrimSpace(raw))
+	v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "svc-")
 	switch v {
 	case GrantSourceAffiliate, GrantSourceBounty, GrantSourceReviews, GrantSourceAdmin, GrantSourcePrizeExtraDraw:
 		return v, nil

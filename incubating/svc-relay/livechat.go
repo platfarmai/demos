@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
@@ -120,7 +121,7 @@ func publicCORSMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type, X-LiveChat-Token, Authorization")
+		c.Header("Access-Control-Allow-Headers", "Content-Type, X-LiveChat-Token, Authorization, If-None-Match")
 		c.Header("Access-Control-Max-Age", "86400")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)
@@ -157,9 +158,57 @@ func (s *server) findPublicLiveChatChannel(ctx context.Context, channelCode stri
 	return ch, nil
 }
 
+var liveChatWidgetETag = func() string {
+	sum := sha256.Sum256([]byte(liveChatWidgetJS))
+	return `"pf-lc-` + hex.EncodeToString(sum[:6]) + `"`
+}()
+
+func widgetETagMatches(ifNoneMatch, etag string) bool {
+	raw := strings.TrimSpace(ifNoneMatch)
+	if raw == "" || etag == "" {
+		return false
+	}
+	if raw == "*" {
+		return true
+	}
+	target := strings.Trim(strings.TrimPrefix(etag, "W/"), `"`)
+	for _, part := range strings.Split(raw, ",") {
+		cand := strings.Trim(strings.TrimPrefix(strings.TrimSpace(part), "W/"), `"`)
+		if cand == target {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidVisitorEmail(email string) bool {
+	if email == "" || len(email) > 254 || strings.ContainsAny(email, " \t\r\n<>") {
+		return false
+	}
+	parsed, err := mail.ParseAddress(email)
+	if err != nil || parsed == nil || !strings.EqualFold(parsed.Address, email) {
+		return false
+	}
+	at := strings.LastIndexByte(email, '@')
+	if at <= 0 || at >= len(email)-3 {
+		return false
+	}
+	domain := email[at+1:]
+	dot := strings.LastIndexByte(domain, '.')
+	if dot <= 0 || dot >= len(domain)-1 || strings.HasPrefix(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	return true
+}
+
 func (s *server) handlePublicWidgetJS(c *gin.Context) {
 	c.Header("Content-Type", "application/javascript; charset=utf-8")
 	c.Header("Cache-Control", "public, max-age=300")
+	c.Header("ETag", liveChatWidgetETag)
+	if widgetETagMatches(c.GetHeader("If-None-Match"), liveChatWidgetETag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
 	c.String(http.StatusOK, liveChatWidgetJS)
 }
 
@@ -179,12 +228,18 @@ func (s *server) handlePublicLiveChatSession(c *gin.Context) {
 		return
 	}
 	visitorEmail := strings.ToLower(strings.TrimSpace(in.VisitorEmail))
-	if visitorEmail != "" {
-		at := strings.IndexByte(visitorEmail, '@')
-		if at <= 0 || at >= len(visitorEmail)-3 || !strings.Contains(visitorEmail[at+1:], ".") || strings.ContainsAny(visitorEmail, " \t\r\n") {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "valid email address is required"})
-			return
-		}
+	if len(visitorEmail) > 254 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "visitorEmail must not exceed 254 characters"})
+		return
+	}
+	if visitorEmail != "" && !isValidVisitorEmail(visitorEmail) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email address is required"})
+		return
+	}
+	visitorName := strings.TrimSpace(in.VisitorName)
+	if len(visitorName) > 120 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "visitorName must not exceed 120 characters"})
+		return
 	}
 	tenantHint := in.TenantID
 	if tenantHint == 0 {
@@ -202,6 +257,10 @@ func (s *server) handlePublicLiveChatSession(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if reqEmail, ok := ch.ConfigMap()["requireEmail"].(bool); ok && reqEmail && visitorEmail == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email address is required"})
 		return
 	}
 
@@ -225,7 +284,6 @@ func (s *server) handlePublicLiveChatSession(c *gin.Context) {
 	if visitorID == "" {
 		visitorID = generateVisitorID()
 	}
-	visitorName := strings.TrimSpace(in.VisitorName)
 	if visitorEmail != "" {
 		if in.Metadata == nil {
 			in.Metadata = map[string]any{}
@@ -347,6 +405,10 @@ func (s *server) handlePublicLiveChatPostMessage(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
+	if len(in.Text) > 4000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "message text must not exceed 4000 bytes"})
+		return
+	}
 	text := strings.TrimSpace(in.Text)
 	if text == "" && len(in.Media) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "text or media is required"})
@@ -369,7 +431,7 @@ func (s *server) handlePublicLiveChatPostMessage(c *gin.Context) {
 		return
 	}
 
-	msg, dup, fwdLogs, err := s.ingestMessage(tctx, ch, inboundMessageInput{
+	msg, dup, _, err := s.ingestMessage(tctx, ch, inboundMessageInput{
 		ConvNo:        conv.ConvNo,
 		ExternalPeer:  conv.ExternalPeerID,
 		PeerName:      conv.PeerName,
@@ -392,11 +454,10 @@ func (s *server) handlePublicLiveChatPostMessage(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"ok":          true,
-		"duplicate":   dup,
-		"convNo":      conv.ConvNo,
-		"message":     msg,
-		"forwardLogs": fwdLogs,
+		"ok":        true,
+		"duplicate": dup,
+		"convNo":    conv.ConvNo,
+		"message":   msg,
 	})
 }
 
@@ -421,7 +482,8 @@ const liveChatWidgetJS = `(function () {
   var greeting = (script && script.getAttribute("data-greeting")) || (isZh ? "您好！请问有什么可以帮您？" : "Hi! How can we help you today?");
   var placeholder = (script && script.getAttribute("data-placeholder")) || (isZh ? "输入消息..." : "Type a message...");
   var sendLabel = (script && script.getAttribute("data-send")) || (isZh ? "发送" : "Send");
-  var accent = (script && script.getAttribute("data-color")) || "#2563eb";
+  var rawAccent = ((script && script.getAttribute("data-color")) || "").trim();
+  var accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : "#2563eb";
   var visitorName = (script && script.getAttribute("data-visitor-name")) || "";
   var visitorEmail = (script && script.getAttribute("data-visitor-email")) || "";
   var requireEmail = (script && script.getAttribute("data-require-email")) !== "false";

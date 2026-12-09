@@ -639,3 +639,53 @@ func TestGracefulDegradationWithoutLotteryAndMultiTenantIsolation(t *testing.T) 
 		t.Fatalf("expected 200 Inertia HTML on /console, got %d", authConsole.Code)
 	}
 }
+
+// 5. Batch 2 Verification: CustomSlug shareParam (?ref=<customSlug>) & [M-06] OBO CallerScopes Isolation.
+func TestCustomSlugShareParamAndCallerScopesIsolation(t *testing.T) {
+	priv := setupTestEnv(t)
+	srv := newTestAffiliateServer(t, nil)
+	router := srv.router()
+
+	promoterTok := mintUserJWT(t, priv, 501, "kai", "user", 10)
+	readOnlySvc := mintServiceJWT(t, priv, "svc-mesh", []string{"affiliate.read"})
+
+	// 1) Set custom slug via PATCH /api/affiliate/me/slug and verify GET /api/affiliate/me returns ?ref=<customSlug>!
+	_ = doJSONReq(t, router, http.MethodGet, "/api/affiliate/me", promoterTok, nil)
+	slugRec := doJSONReq(t, router, http.MethodPatch, "/api/affiliate/me/slug", promoterTok, map[string]any{
+		"custom_slug": "kai-vip",
+	})
+	if slugRec.Code != http.StatusOK {
+		t.Fatalf("update custom slug failed (%d): %s", slugRec.Code, slugRec.Body.String())
+	}
+	meRec := doJSONReq(t, router, http.MethodGet, "/api/affiliate/me", promoterTok, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("GET /me failed (%d): %s", meRec.Code, meRec.Body.String())
+	}
+	meMap := decodeMap(t, meRec)
+	if meMap["shareParam"] != "?ref=kai-vip" || meMap["share_param"] != "?ref=kai-vip" {
+		t.Fatalf("expected shareParam=?ref=kai-vip when custom_slug is set, got %v / %v", meMap["shareParam"], meMap["share_param"])
+	}
+
+	// 2) [M-06] OBO CallerScopes isolation: user token carries affiliate.admin scope, but CallerSvc only has affiliate.read -> 403 on PUT /program!
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss":       "pf-auth",
+		"aud":       "platfarm",
+		"tokenType": "access",
+		"userId":    1,
+		"username":  "admin10",
+		"role":      "admin",
+		"tenantId":  10,
+		"scopes":    []string{"affiliate.admin"},
+		"exp":       time.Now().Add(time.Hour).Unix(),
+	})
+	adminWithScopes, err := tok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oboRec := doJSONReq(t, router, http.MethodPut, "/api/affiliate/program", readOnlySvc, map[string]any{
+		"signup_reward_coins": 999,
+	}, [2]string{"X-PF-User-Token", adminWithScopes})
+	if oboRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OBO CallerScopes lacks affiliate.admin, got %d: %s", oboRec.Code, oboRec.Body.String())
+	}
+}

@@ -245,6 +245,26 @@ func resolveTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
 	return qTid, true
 }
 
+func applyBodyTenantOverride(c *gin.Context, claims *pfauth.Claims, currentTenantID int, snakePtr, camelPtr *int) (int, bool) {
+	ptr := snakePtr
+	if ptr == nil {
+		ptr = camelPtr
+	}
+	if ptr == nil {
+		return currentTenantID, true
+	}
+	bTid := *ptr
+	if bTid <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenant_id"})
+		return 0, false
+	}
+	if !canOverrideTenant(claims) && bTid != effectiveTenantID(claims) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "cross-tenant access requires platform superadmin"})
+		return 0, false
+	}
+	return bTid, true
+}
+
 func hasAnyBountyScope(claims *pfauth.Claims, allowed ...string) bool {
 	for _, sc := range allowed {
 		if claims.HasScope("svc-bounty:"+sc) || claims.HasScope(sc) {
@@ -252,6 +272,14 @@ func hasAnyBountyScope(claims *pfauth.Claims, allowed ...string) bool {
 		}
 	}
 	return false
+}
+
+func hasCallerOnlyScope(claims *pfauth.Claims, allowed ...string) bool {
+	if claims == nil || len(claims.CallerScopes) == 0 {
+		return false
+	}
+	probe := &pfauth.Claims{Scopes: claims.CallerScopes}
+	return hasAnyBountyScope(probe, allowed...)
 }
 
 func isAdminClaims(claims *pfauth.Claims) bool {
@@ -305,7 +333,7 @@ func requireBountyRead(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return nil, 0, false
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyBountyScope(claims, "bounty.read", "bounty.submit", "bounty.review", "bounty.admin") {
+		if !hasCallerOnlyScope(claims, "bounty.read", "bounty.submit", "bounty.review", "bounty.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller bounty.read scope required"})
 			return nil, 0, false
 		}
@@ -333,7 +361,7 @@ func requireBountySubmit(c *gin.Context) (*pfauth.Claims, int, bool) {
 		}
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyBountyScope(claims, "bounty.submit", "bounty.admin") {
+		if !hasCallerOnlyScope(claims, "bounty.submit", "bounty.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller bounty.submit scope required"})
 			return nil, 0, false
 		}
@@ -363,7 +391,7 @@ func requireBountyReview(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyBountyScope(claims, "bounty.review", "bounty.admin") {
+		if !hasCallerOnlyScope(claims, "bounty.review", "bounty.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller bounty.review scope required"})
 			return nil, 0, false
 		}
@@ -397,7 +425,7 @@ func requireBountyAdmin(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyBountyScope(claims, "bounty.admin") {
+		if !hasCallerOnlyScope(claims, "bounty.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller bounty.admin scope required"})
 			return nil, 0, false
 		}
@@ -1073,6 +1101,8 @@ func (s *server) handleClaimCampaign(c *gin.Context) {
 // ── Step 2: Creator Submits Video ────────────────────────────────────────────
 
 type submissionPayload struct {
+	TenantID      *int   `json:"tenant_id"`
+	TenantIDC     *int   `json:"tenantId"`
 	CampaignCode  string `json:"campaign_code"`
 	CampaignCodeC string `json:"campaignCode"`
 	VideoURL      string `json:"video_url"`
@@ -1100,6 +1130,10 @@ func (s *server) handleCreateSubmission(c *gin.Context) {
 	var in submissionPayload
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid submission payload"})
+		return
+	}
+	tenantID, ok = applyBodyTenantOverride(c, claims, tenantID, in.TenantID, in.TenantIDC)
+	if !ok {
 		return
 	}
 
@@ -1419,11 +1453,7 @@ func (s *server) executeInspection(
 }
 
 func (s *server) handleInspectSubmission(c *gin.Context) {
-	claims, ok := requireAuth(c)
-	if !ok {
-		return
-	}
-	tenantID, ok := resolveTenantID(c, claims)
+	claims, tenantID, ok := requireBountySubmit(c)
 	if !ok {
 		return
 	}
@@ -1478,6 +1508,8 @@ func (s *server) handleInspectSubmission(c *gin.Context) {
 // ── Step 4: Operator Review / Re-check & Differential Milestone Payout ───────
 
 type reviewPayload struct {
+	TenantID      *int    `json:"tenant_id"`
+	TenantIDC     *int    `json:"tenantId"`
 	SubNo         string  `json:"sub_no"`
 	SubNoC        string  `json:"subNo"`
 	Status        string  `json:"status"`
@@ -1511,6 +1543,10 @@ func (s *server) handleReviewSubmissionCommon(c *gin.Context, paramSubNo string)
 	var in reviewPayload
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid review payload"})
+		return
+	}
+	tenantID, ok = applyBodyTenantOverride(c, claims, tenantID, in.TenantID, in.TenantIDC)
+	if !ok {
 		return
 	}
 

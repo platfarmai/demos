@@ -887,3 +887,170 @@ func TestMultiTenantIsolation_And_ConsoleRender(t *testing.T) {
 		t.Fatalf("console HTML render failed: %d", consoleRec.Code)
 	}
 }
+
+// 5. Batch 2 Verification:
+//   - [C-04] validateGrantSource backwards-compatibility ("svc-bounty"/"svc-reviews" -> "bounty"/"reviews")
+//     and end-to-end httptest payload compatibility with svc-bounty & svc-reviews (omitted campaign_code auto-resolving primary campaign).
+//   - [H-05] Single-tenant user (claims.TenantId == 0 -> tenantID = 1) BillingCharge & BillingTopup send
+//     clean service-call context (preserving X-Request-Id WITHOUT X-PF-User-Token OBO header) to Wallet(tenant_id = 1).
+func TestGrantSourceCompatAndBillingCleanServiceContext(t *testing.T) {
+	priv := setupTestAuth(t)
+	adminTok := mintUserJWT(t, priv, 1, "admin", "admin", 0)         // single-tenant admin (tenantId=0 -> effective 1)
+	singleTenantUser := mintUserJWT(t, priv, 77, "solo", "user", 0)  // single-tenant player (tenantId=0 -> effective 1)
+	bountySvcTok := mintServiceJWT(t, priv, "svc-bounty", "lottery.grant")
+	reviewsSvcTok := mintServiceJWT(t, priv, "svc-reviews", "lottery.grant")
+	lotteryInternalTok := mintServiceJWT(t, priv, "svc-lottery", "svc-billing:charge", "svc-billing:topup")
+
+	var (
+		mu             sync.Mutex
+		seenUserTokens []string
+		seenReqIDs     []string
+		seenTenantIDs  []int
+	)
+	billingHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/billing/charge" || r.URL.Path == "/api/billing/topup" {
+			var req pfclient.LedgerMutationRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			seenUserTokens = append(seenUserTokens, r.Header.Get("X-PF-User-Token"))
+			seenReqIDs = append(seenReqIDs, r.Header.Get("X-Request-Id"))
+			seenTenantIDs = append(seenTenantIDs, req.TenantID)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(pfclient.LedgerMutationResult{
+				OK:       true,
+				TenantID: req.TenantID,
+				Balance:  500,
+				EntryID:  1,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer billingHTTP.Close()
+
+	pfc := pfclient.New(pfclient.Config{
+		GatewayURL:  billingHTTP.URL,
+		StaticToken: lotteryInternalTok,
+		HTTPClient:  billingHTTP.Client(),
+	})
+	srv := newTestLotteryServer(t, pfc)
+	r := srv.router()
+
+	// Create primary enabled campaign in tenant 1 (daily_free_draws=0, cost_coins_per_draw=25, max_paid_draws_per_day=2)
+	cRec := doJSONReq(t, r, http.MethodPost, "/api/lottery/campaigns", adminTok, map[string]any{
+		"code":                   "main-wheel",
+		"title":                  "主幸运转盘",
+		"daily_free_draws":       0,
+		"cost_coins_per_draw":    25,
+		"max_paid_draws_per_day": 2,
+		"prizes": []map[string]any{
+			{
+				"code":         "coins-10",
+				"name":         "10 金币",
+				"prize_type":   "coins",
+				"weight":       100,
+				"total_stock":  -1,
+				"coins_amount": 10,
+			},
+		},
+	})
+	if cRec.Code != http.StatusCreated {
+		t.Fatalf("create campaign failed: %d %s", cRec.Code, cRec.Body.String())
+	}
+
+	// 1) Exact svc-bounty grantReq shape (source="bounty", source_ref="SUB-...", omitted campaign_code)
+	bountyGrant := doJSONReq(t, r, http.MethodPost, "/api/lottery/tickets/grant", bountySvcTok, map[string]any{
+		"tenant_id":       1,
+		"tenantId":        1,
+		"user_id":         77,
+		"userId":          77,
+		"username":        "solo",
+		"draws":           1,
+		"count":           1,
+		"tickets":         1,
+		"source":          "bounty",
+		"source_ref":      "SUB-20261209-AAAA1111",
+		"sourceRef":       "SUB-20261209-AAAA1111",
+		"idempotency_key": "bounty-draw-SUB-20261209-AAAA1111-t1",
+		"idempotencyKey":  "bounty-draw-SUB-20261209-AAAA1111-t1",
+	})
+	if bountyGrant.Code != http.StatusOK {
+		t.Fatalf("bounty grant payload rejected: %d %s", bountyGrant.Code, bountyGrant.Body.String())
+	}
+	bgMap := mustDecodeMap(t, bountyGrant)
+	if bgMap["campaign_code"] != "main-wheel" || bgMap["grant"].(map[string]any)["source"] != "bounty" || bgMap["grant"].(map[string]any)["source_ref"] != "SUB-20261209-AAAA1111" {
+		t.Fatalf("unexpected bounty grant result: %+v", bgMap)
+	}
+
+	// 2) Exact svc-reviews lotteryReq shape (source="reviews", source_ref="rev_...", omitted campaign_code)
+	reviewsGrant := doJSONReq(t, r, http.MethodPost, "/api/lottery/tickets/grant", reviewsSvcTok, map[string]any{
+		"tenantId":           1,
+		"tenant_id":          1,
+		"userId":             77,
+		"user_id":            77,
+		"siteKey":            "clearfell",
+		"site_key":           "clearfell",
+		"count":              1,
+		"tickets":            1,
+		"draws":              1,
+		"orderNo":            "ORD-9001",
+		"order_no":           "ORD-9001",
+		"externalReviewId":   "rev_9001",
+		"external_review_id": "rev_9001",
+		"source":             "reviews",
+		"source_ref":         "rev_9001",
+		"sourceRef":          "rev_9001",
+		"idempotencyKey":     "tr-draw-clearfell-rev_9001",
+		"idempotency_key":    "tr-draw-clearfell-rev_9001",
+	})
+	if reviewsGrant.Code != http.StatusOK {
+		t.Fatalf("reviews grant payload rejected: %d %s", reviewsGrant.Code, reviewsGrant.Body.String())
+	}
+	rgMap := mustDecodeMap(t, reviewsGrant)
+	if rgMap["campaign_code"] != "main-wheel" || rgMap["grant"].(map[string]any)["source"] != "reviews" || rgMap["grant"].(map[string]any)["source_ref"] != "rev_9001" {
+		t.Fatalf("unexpected reviews grant result: %+v", rgMap)
+	}
+
+	// 3) Defensive legacy "svc-" prefix normalization in validateGrantSource
+	legacyGrant := doJSONReq(t, r, http.MethodPost, "/api/lottery/tickets/grant", bountySvcTok, map[string]any{
+		"tenant_id":       1,
+		"user_id":         77,
+		"tickets":         1,
+		"source":          "svc-bounty",
+		"idempotency_key": "legacy-svc-prefix-1",
+	})
+	if legacyGrant.Code != http.StatusOK || mustDecodeMap(t, legacyGrant)["grant"].(map[string]any)["source"] != "bounty" {
+		t.Fatalf("expected legacy svc-bounty source to normalize to bounty: %d %s", legacyGrant.Code, legacyGrant.Body.String())
+	}
+
+	// 4) Consume all 3 bonus tickets + 1 coin-paid draw with X-Request-Id header as single-tenant user (tenantId=0 -> effective 1)
+	// Every coins win (BillingTopup) and coin spend (BillingCharge) MUST strip X-PF-User-Token while keeping X-Request-Id & TenantID=1!
+	for i := 0; i < 4; i++ {
+		dRec := doJSONReq(t, r, http.MethodPost, "/api/lottery/campaigns/main-wheel/draw", singleTenantUser,
+			map[string]any{"pay_with_coins": true},
+			[2]string{"X-Request-Id", "req-wallet-ctx-001"})
+		if dRec.Code != http.StatusOK {
+			t.Fatalf("draw #%d failed: %d %s", i+1, dRec.Code, dRec.Body.String())
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// 4 draws * 1 BillingTopup + 1 BillingCharge on the 4th draw = 5 billing calls total
+	if len(seenUserTokens) != 5 {
+		t.Fatalf("expected 5 billing calls (4 topups + 1 charge), got %d", len(seenUserTokens))
+	}
+	for idx := range seenUserTokens {
+		if seenUserTokens[idx] != "" {
+			t.Fatalf("H-05 VIOLATION: billing call #%d leaked X-PF-User-Token=%q", idx, seenUserTokens[idx])
+		}
+		if seenReqIDs[idx] != "req-wallet-ctx-001" {
+			t.Fatalf("expected X-Request-Id preserved as req-wallet-ctx-001 on billing call #%d, got %q", idx, seenReqIDs[idx])
+		}
+		if seenTenantIDs[idx] != 1 {
+			t.Fatalf("expected TenantID=1 on billing call #%d, got %d", idx, seenTenantIDs[idx])
+		}
+	}
+}

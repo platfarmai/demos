@@ -32,6 +32,7 @@ type drawExecutionInput struct {
 	UserID       string
 	Username     string
 	PayWithCoins bool
+	RequestID    string
 }
 
 type drawExecutionResult struct {
@@ -263,7 +264,7 @@ func (s *server) executeDraw(oboCtx context.Context, in drawExecutionInput) (*dr
 			if s.pfc == nil {
 				return errBillingUnavailable
 			}
-			chargeCtx, cancel := context.WithTimeout(oboCtx, 5*time.Second)
+			chargeCtx, cancel := context.WithTimeout(cleanServiceCallContext(oboCtx, in.RequestID), 5*time.Second)
 			_, cErr := s.pfc.BillingCharge(chargeCtx, pfclient.LedgerMutationRequest{
 				TenantID:       in.TenantID,
 				Amount:         campaign.CostCoinsPerDraw,
@@ -344,7 +345,7 @@ func (s *server) executeDraw(oboCtx context.Context, in drawExecutionInput) (*dr
 			coinsWon = chosen.CoinsAmount
 			fulfillmentStatus = FulfillmentFulfilled
 			if chosen.CoinsAmount > 0 {
-				synced, topupErr := s.topupCoinsReward(oboCtx, in.TenantID, in.UserID, campaign.Code, chosen.Code, drawNo, chosen.CoinsAmount)
+				synced, topupErr := s.topupCoinsReward(cleanServiceCallContext(oboCtx, in.RequestID), in.TenantID, in.UserID, campaign.Code, chosen.Code, drawNo, chosen.CoinsAmount)
 				if topupErr != nil {
 					return topupErr
 				}
@@ -464,7 +465,7 @@ func (s *server) topupCoinsReward(oboCtx context.Context, tenantID int, userID, 
 		}
 		return false, nil
 	}
-	topupCtx, cancel := context.WithTimeout(oboCtx, 2500*time.Millisecond)
+	topupCtx, cancel := context.WithTimeout(cleanServiceCallContext(oboCtx), 2500*time.Millisecond)
 	defer cancel()
 
 	_, err := s.pfc.BillingTopup(topupCtx, pfclient.LedgerMutationRequest{
@@ -481,6 +482,20 @@ func (s *server) topupCoinsReward(oboCtx context.Context, tenantID int, userID, 
 	}
 	// Standalone dev/test graceful degradation when svc-billing is unreachable (404/502/network error)
 	return false, nil
+}
+
+// cleanServiceCallContext strips any user OBO token (X-PF-User-Token) while preserving
+// X-Request-Id, Mesh trace headers, and request deadlines so svc-billing resolves tenantId
+// consistently from LedgerMutationRequest.TenantID under svc-lottery's service token.
+func cleanServiceCallContext(ctx context.Context, reqID ...string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clean := pfclient.WithUserToken(ctx, "")
+	if len(reqID) > 0 && strings.TrimSpace(reqID[0]) != "" {
+		clean = pfclient.WithRequestID(clean, reqID[0])
+	}
+	return clean
 }
 
 func pickWeightedPrize(candidates []LotteryPrize) (LotteryPrize, error) {

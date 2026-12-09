@@ -293,6 +293,20 @@ func (s *server) evaluateAndGrantReward(ctx context.Context, unit *ReviewUnit, i
 	if item.BuyerUserID == 0 && matchedInv.BuyerUserID > 0 {
 		item.BuyerUserID = matchedInv.BuyerUserID
 	}
+	if item.BuyerUserID <= 0 {
+		now := time.Now().UTC()
+		const guestNote = "guest review (no buyer_user_id)"
+		_ = s.db.WithContext(ctx).Model(&ReviewItem{}).
+			Where("id = ? AND tenant_id = ?", item.ID, unit.TenantID).
+			Updates(map[string]any{
+				"reward_status": RewardStatusPending,
+				"reward_note":   guestNote,
+				"updated_at":    now,
+			}).Error
+		item.RewardStatus = RewardStatusPending
+		item.RewardNote = guestNote
+		return false, nil
+	}
 
 	coinDone := item.CoinRewarded
 	drawDone := item.DrawRewarded
@@ -326,9 +340,6 @@ func (s *server) evaluateAndGrantReward(ctx context.Context, unit *ReviewUnit, i
 	if unit.RewardDraws > 0 && !drawDone {
 		drawIdemKey := fmt.Sprintf("tr-draw-%s-%s", unit.SiteKey, item.ExternalReviewID)
 		campaign := strings.TrimSpace(unit.LotteryCampaignCode)
-		if campaign == "" {
-			campaign = "trustpilot-review"
-		}
 		lotteryReq := map[string]any{
 			"tenantId":           unit.TenantID,
 			"tenant_id":          unit.TenantID,
@@ -336,8 +347,6 @@ func (s *server) evaluateAndGrantReward(ctx context.Context, unit *ReviewUnit, i
 			"user_id":            item.BuyerUserID,
 			"siteKey":            unit.SiteKey,
 			"site_key":           unit.SiteKey,
-			"campaignCode":       campaign,
-			"campaign_code":      campaign,
 			"count":              unit.RewardDraws,
 			"tickets":            unit.RewardDraws,
 			"draws":              unit.RewardDraws,
@@ -345,10 +354,16 @@ func (s *server) evaluateAndGrantReward(ctx context.Context, unit *ReviewUnit, i
 			"order_no":           matchedInv.OrderNo,
 			"externalReviewId":   item.ExternalReviewID,
 			"external_review_id": item.ExternalReviewID,
-			"source":             "svc-reviews",
+			"source":             "reviews",
+			"source_ref":         item.ExternalReviewID,
+			"sourceRef":          item.ExternalReviewID,
 			"reason":             fmt.Sprintf("Trustpilot verified review %s (order %s)", item.ExternalReviewID, matchedInv.OrderNo),
 			"idempotencyKey":     drawIdemKey,
 			"idempotency_key":    drawIdemKey,
+		}
+		if campaign != "" {
+			lotteryReq["campaignCode"] = campaign
+			lotteryReq["campaign_code"] = campaign
 		}
 		lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		var lotteryResp map[string]any
@@ -359,7 +374,11 @@ func (s *server) evaluateAndGrantReward(ctx context.Context, unit *ReviewUnit, i
 		} else {
 			drawDone = true
 			rewardedDraws = unit.RewardDraws
-			notes = append(notes, fmt.Sprintf("draws:+%d(%s)", unit.RewardDraws, campaign))
+			if campaign != "" {
+				notes = append(notes, fmt.Sprintf("draws:+%d(%s)", unit.RewardDraws, campaign))
+			} else {
+				notes = append(notes, fmt.Sprintf("draws:+%d", unit.RewardDraws))
+			}
 		}
 	}
 

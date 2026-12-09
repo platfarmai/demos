@@ -4,7 +4,7 @@
 # 全部第三方凭证、Token 共享与回调验签委托给 svc-connect，实时推送委托给 svc-realtime。
 manifest: v1
 id: svc-relay
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 

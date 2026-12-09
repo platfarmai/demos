@@ -5,7 +5,7 @@
 #   3. 双模式协同：支持 Hub 中心直推 + Relay 业务站加密转发至中心 (如 ads.mmom.com)，并支持旁路智能镜像至 svc-ads (/track & /purchase，防非 Google 点击污染 gclid)。
 manifest: v1
 id: svc-seo
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 

@@ -5,7 +5,7 @@
 #   3. 累计里程碑差额发奖：视频随热度增长多次复审时，通过 bounty_tier_payouts 唯一约束仅补发新达标梯度的差额固定金币 (svc-billing:topup) 与抽奖次数 (svc-lottery:lottery.grant)，幂等防重发。
 manifest: v1
 id: svc-bounty
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 

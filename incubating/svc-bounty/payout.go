@@ -245,25 +245,26 @@ func (s *server) syncPendingTierPayouts(oboCtx context.Context, tenantID int, ca
 				lCtx, cancel := context.WithTimeout(sysCtx, 3*time.Second)
 				drawIdempKey := fmt.Sprintf("bounty-draw-%s-%s", sub.SubNo, p.TierID)
 				wheelCode := strings.TrimSpace(camp.LotteryCampaignCode)
-				if wheelCode == "" {
-					wheelCode = camp.Code
-				}
 				grantReq := map[string]any{
 					"tenant_id":       tenantID,
 					"tenantId":        tenantID,
-					"campaign_code":   wheelCode,
-					"campaignCode":    wheelCode,
 					"user_id":         sub.UserID,
 					"userId":          sub.UserID,
 					"username":        sub.Username,
 					"draws":           p.RewardDraws,
 					"count":           p.RewardDraws,
 					"tickets":         p.RewardDraws,
-					"source":          "svc-bounty",
+					"source":          "bounty",
+					"source_ref":      sub.SubNo,
+					"sourceRef":       sub.SubNo,
 					"reason":          fmt.Sprintf("bounty:%s:%s:%s", camp.Code, sub.SubNo, p.TierID),
 					"ref_no":          sub.SubNo,
 					"idempotency_key": drawIdempKey,
 					"idempotencyKey":  drawIdempKey,
+				}
+				if wheelCode != "" {
+					grantReq["campaign_code"] = wheelCode
+					grantReq["campaignCode"] = wheelCode
 				}
 				var grantOut map[string]any
 				lErr := s.pfc.DoJSON(lCtx, http.MethodPost, "/api/lottery/tickets/grant", grantReq, &grantOut)

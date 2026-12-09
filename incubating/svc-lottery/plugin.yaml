@@ -5,7 +5,7 @@
 #   3. 跨插件松耦合联动：暴露幂等发放抽奖券接口 (/api/lottery/tickets/grant)，供 svc-affiliate / svc-bounty / svc-reviews 等插件无缝发放奖励次数。
 manifest: v1
 id: svc-lottery
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 

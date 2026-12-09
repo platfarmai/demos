@@ -916,3 +916,105 @@ func TestSecurityLiveChatHijackRBACSecretRedactionAndSSRF(t *testing.T) {
 		}
 	}
 }
+
+// ── Test 7: Batch 2 LiveChat Hardening (ETag 304, CSS Color Sanitizer, forwardLogs Omission, requireEmail & Length Caps) ──
+
+func TestLiveChatETagColorSanitizerNoForwardLogsAndInputCaps(t *testing.T) {
+	priv := setupTestRSA(t)
+	srv := newTestServer(t, nil)
+	r := srv.router()
+	adminTok := mintAccessJWT(t, priv, 1, "admin", "admin", 1)
+
+	// 1. [M-05] widget.js SHA-256 ETag ("pf-lc-<12hex>"), 304 Not Modified, and CSS data-color hex sanitizer
+	wRec := doReq(t, r, http.MethodGet, "/api/relay/public/widget.js", "", nil)
+	if wRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on widget.js, got %d", wRec.Code)
+	}
+	etag := wRec.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `"pf-lc-`) || len(etag) != len(`"pf-lc-`)+12+1 {
+		t.Fatalf("expected ETag \"pf-lc-<12hex>\", got %q", etag)
+	}
+	if !strings.Contains(wRec.Body.String(), `/^#[0-9a-fA-F]{3,8}$/.test(rawAccent)`) {
+		t.Fatalf("widget.js missing data-color hex sanitization regex")
+	}
+	notMod := doReq(t, r, http.MethodGet, "/api/relay/public/widget.js", "", nil, [2]string{"If-None-Match", etag})
+	if notMod.Code != http.StatusNotModified || notMod.Body.Len() != 0 {
+		t.Fatalf("expected 304 Not Modified on matching If-None-Match, got %d (%d bytes)", notMod.Code, notMod.Body.Len())
+	}
+
+	// 2. [LOW-01/02] Create LiveChat channel with config.requireEmail = true
+	if rec := doReq(t, r, http.MethodPost, "/api/relay/channels", adminTok, map[string]any{
+		"channelCode": "lc_strict",
+		"name":        "Strict Email LiveChat",
+		"kind":        "livechat",
+		"config":      map[string]any{"requireEmail": true},
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create lc_strict channel failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Missing email when requireEmail=true -> 400
+	if rec := doReq(t, r, http.MethodPost, "/api/relay/public/livechat/session", "", map[string]any{
+		"channelCode": "lc_strict",
+		"visitorName": "Alice",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when requireEmail=true and visitorEmail is empty, got %d", rec.Code)
+	}
+
+	// Malformed emails (including display-name injection & missing domain dot) -> 400
+	for _, badEmail := range []string{
+		"not-an-email",
+		"alice@localhost",
+		"Alice <alice@example.com>",
+		strings.Repeat("a", 245) + "@example.com", // > 254 chars
+	} {
+		if rec := doReq(t, r, http.MethodPost, "/api/relay/public/livechat/session", "", map[string]any{
+			"channelCode":  "lc_strict",
+			"visitorEmail": badEmail,
+		}); rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid visitorEmail=%q, got %d", badEmail, rec.Code)
+		}
+	}
+
+	// visitorName > 120 chars -> 400
+	if rec := doReq(t, r, http.MethodPost, "/api/relay/public/livechat/session", "", map[string]any{
+		"channelCode":  "lc_strict",
+		"visitorEmail": "alice@example.com",
+		"visitorName":  strings.Repeat("N", 121),
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when visitorName > 120 chars, got %d", rec.Code)
+	}
+
+	// Valid email & name -> 200
+	sessRec := doReq(t, r, http.MethodPost, "/api/relay/public/livechat/session", "", map[string]any{
+		"channelCode":  "lc_strict",
+		"visitorEmail": "alice@example.com",
+		"visitorName":  "Alice",
+	})
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid lc_strict session, got %d: %s", sessRec.Code, sessRec.Body.String())
+	}
+	sess := decodeMap(t, sessRec)
+	convNo := sess["convNo"].(string)
+	sessTok := sess["sessionToken"].(string)
+
+	// Message text > 4000 bytes -> 400
+	if rec := doReq(t, r, http.MethodPost, "/api/relay/public/livechat/messages", "", map[string]any{
+		"convNo": convNo,
+		"text":   strings.Repeat("x", 4001),
+	}, [2]string{"X-LiveChat-Token", sessTok}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when message text > 4000 bytes, got %d", rec.Code)
+	}
+
+	// 3. [H-07] Valid public message POST MUST NOT leak "forwardLogs" in JSON response!
+	msgRec := doReq(t, r, http.MethodPost, "/api/relay/public/livechat/messages", "", map[string]any{
+		"convNo": convNo,
+		"text":   "Hello support!",
+	}, [2]string{"X-LiveChat-Token", sessTok})
+	if msgRec.Code != http.StatusOK {
+		t.Fatalf("valid livechat message failed: %d %s", msgRec.Code, msgRec.Body.String())
+	}
+	msgMap := decodeMap(t, msgRec)
+	if _, leaked := msgMap["forwardLogs"]; leaked {
+		t.Fatalf("SECURITY LEAK [H-07]: public POST /public/livechat/messages leaked forwardLogs: %+v", msgMap)
+	}
+}

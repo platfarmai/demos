@@ -263,6 +263,26 @@ func resolveTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
 	return qTid, true
 }
 
+func applyBodyTenantOverride(c *gin.Context, claims *pfauth.Claims, currentTenantID int, snakePtr, camelPtr *int) (int, bool) {
+	ptr := snakePtr
+	if ptr == nil {
+		ptr = camelPtr
+	}
+	if ptr == nil {
+		return currentTenantID, true
+	}
+	bTid := *ptr
+	if bTid <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenant_id"})
+		return 0, false
+	}
+	if !canOverrideTenant(claims) && bTid != effectiveTenantID(claims) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "cross-tenant access requires platform superadmin"})
+		return 0, false
+	}
+	return bTid, true
+}
+
 func hasAnyReviewsScope(claims *pfauth.Claims, allowed ...string) bool {
 	for _, sc := range allowed {
 		if claims.HasScope("svc-reviews:"+sc) || claims.HasScope(sc) {
@@ -270,6 +290,14 @@ func hasAnyReviewsScope(claims *pfauth.Claims, allowed ...string) bool {
 		}
 	}
 	return false
+}
+
+func hasCallerOnlyScope(claims *pfauth.Claims, allowed ...string) bool {
+	if claims == nil || len(claims.CallerScopes) == 0 {
+		return false
+	}
+	probe := &pfauth.Claims{Scopes: claims.CallerScopes}
+	return hasAnyReviewsScope(probe, allowed...)
 }
 
 func requireAuth(c *gin.Context) (*pfauth.Claims, bool) {
@@ -299,7 +327,7 @@ func requireReviewsRead(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyReviewsScope(claims, "reviews.read", "reviews.invite", "reviews.sync", "reviews.admin") {
+		if !hasCallerOnlyScope(claims, "reviews.read", "reviews.invite", "reviews.sync", "reviews.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller reviews.read scope required"})
 			return nil, 0, false
 		}
@@ -333,7 +361,7 @@ func requireReviewsInvite(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyReviewsScope(claims, "reviews.invite", "reviews.admin") {
+		if !hasCallerOnlyScope(claims, "reviews.invite", "reviews.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller reviews.invite scope required"})
 			return nil, 0, false
 		}
@@ -367,7 +395,7 @@ func requireReviewsSync(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyReviewsScope(claims, "reviews.sync", "reviews.admin") {
+		if !hasCallerOnlyScope(claims, "reviews.sync", "reviews.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller reviews.sync scope required"})
 			return nil, 0, false
 		}
@@ -401,7 +429,7 @@ func requireReviewsAdmin(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnyReviewsScope(claims, "reviews.admin") {
+		if !hasCallerOnlyScope(claims, "reviews.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller reviews.admin scope required"})
 			return nil, 0, false
 		}
@@ -493,9 +521,19 @@ func (s *server) handleMe(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if (claims.TokenType == "service" || claims.TokenType == "app") && len(claims.Scopes) > 0 {
-		if !hasAnyReviewsScope(claims, "reviews.read", "reviews.invite", "reviews.sync", "reviews.admin") {
+	if claims.TokenType == "service" || claims.TokenType == "app" {
+		if len(claims.Scopes) > 0 && !hasAnyReviewsScope(claims, "reviews.read", "reviews.invite", "reviews.sync", "reviews.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "reviews.read scope required"})
+			return
+		}
+		if claims.TokenType == "app" && len(claims.Scopes) == 0 {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "reviews.read scope required"})
+			return
+		}
+	}
+	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
+		if !hasCallerOnlyScope(claims, "reviews.read", "reviews.invite", "reviews.sync", "reviews.admin") {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller reviews.read scope required"})
 			return
 		}
 	}
@@ -1468,6 +1506,8 @@ func (s *server) handleListInvitations(c *gin.Context) {
 }
 
 type invitationCreatePayload struct {
+	TenantID           *int   `json:"tenant_id"`
+	TenantIDCamel      *int   `json:"tenantId"`
 	SiteKey            string `json:"site_key"`
 	SiteKeyCamel       string `json:"siteKey"`
 	OrderNo            string `json:"order_no"`
@@ -1495,6 +1535,10 @@ func (s *server) handleCreateInvitation(c *gin.Context) {
 	var in invitationCreatePayload
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON payload"})
+		return
+	}
+	tenantID, ok = applyBodyTenantOverride(c, claims, tenantID, in.TenantID, in.TenantIDCamel)
+	if !ok {
 		return
 	}
 

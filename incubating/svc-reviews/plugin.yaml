@@ -5,7 +5,7 @@
 #   3. 评价同步、Webhook 实时验签与中立合规验证发奖：支持 Trustpilot API 同步与常量时间 webhook_secret 验签，匹配 reference_id(order_no) 幂等触发 svc-billing 金币奖励与 svc-lottery 抽奖券发放。
 manifest: v1
 id: svc-reviews
-version: 0.1.0
+version: 0.1.1
 lang: go
 trust: first-party
 

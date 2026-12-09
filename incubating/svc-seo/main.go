@@ -265,6 +265,9 @@ func resolveTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
 	own := effectiveTenantID(claims)
 	raw := strings.TrimSpace(c.Query("tenantId"))
 	if raw == "" {
+		raw = strings.TrimSpace(c.Query("tenant_id"))
+	}
+	if raw == "" {
 		return own, true
 	}
 	qTid, err := strconv.Atoi(raw)
@@ -279,6 +282,26 @@ func resolveTenantID(c *gin.Context, claims *pfauth.Claims) (int, bool) {
 	return qTid, true
 }
 
+func applyBodyTenantOverride(c *gin.Context, claims *pfauth.Claims, currentTenantID int, snakePtr, camelPtr *int) (int, bool) {
+	ptr := snakePtr
+	if ptr == nil {
+		ptr = camelPtr
+	}
+	if ptr == nil {
+		return currentTenantID, true
+	}
+	bTid := *ptr
+	if bTid <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid tenant_id"})
+		return 0, false
+	}
+	if !canOverrideTenant(claims) && bTid != effectiveTenantID(claims) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "cross-tenant access requires platform superadmin"})
+		return 0, false
+	}
+	return bTid, true
+}
+
 func hasAnySeoScope(claims *pfauth.Claims, allowed ...string) bool {
 	for _, sc := range allowed {
 		if claims.HasScope("svc-seo:"+sc) || claims.HasScope(sc) {
@@ -286,6 +309,14 @@ func hasAnySeoScope(claims *pfauth.Claims, allowed ...string) bool {
 		}
 	}
 	return false
+}
+
+func hasCallerOnlyScope(claims *pfauth.Claims, allowed ...string) bool {
+	if claims == nil || len(claims.CallerScopes) == 0 {
+		return false
+	}
+	probe := &pfauth.Claims{Scopes: claims.CallerScopes}
+	return hasAnySeoScope(probe, allowed...)
 }
 
 func requireAuth(c *gin.Context) (*pfauth.Claims, bool) {
@@ -297,22 +328,60 @@ func requireAuth(c *gin.Context) (*pfauth.Claims, bool) {
 	return claims, true
 }
 
-func requireSeoRead(c *gin.Context) (*pfauth.Claims, int, bool) {
+func requireSeoMeAuth(c *gin.Context) (*pfauth.Claims, int, bool) {
 	claims, ok := requireAuth(c)
 	if !ok {
 		return nil, 0, false
 	}
-	if (claims.TokenType == "service" || claims.TokenType == "app") && len(claims.Scopes) > 0 {
-		if !hasAnySeoScope(claims, "seo.read", "seo.push", "seo.admin") {
+	if claims.TokenType == "service" || claims.TokenType == "app" {
+		if len(claims.Scopes) > 0 && !hasAnySeoScope(claims, "seo.read", "seo.push", "seo.admin") {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "seo.read scope required"})
+			return nil, 0, false
+		}
+		if claims.TokenType == "app" && len(claims.Scopes) == 0 {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "seo.read scope required"})
 			return nil, 0, false
 		}
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnySeoScope(claims, "seo.read", "seo.push", "seo.admin") {
+		if !hasCallerOnlyScope(claims, "seo.read", "seo.push", "seo.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller seo.read scope required"})
 			return nil, 0, false
 		}
+	}
+	tid, ok := resolveTenantID(c, claims)
+	if !ok {
+		return nil, 0, false
+	}
+	return claims, tid, true
+}
+
+func requireSeoRead(c *gin.Context) (*pfauth.Claims, int, bool) {
+	claims, ok := requireAuth(c)
+	if !ok {
+		return nil, 0, false
+	}
+	if claims.TokenType == "service" || claims.TokenType == "app" {
+		if len(claims.Scopes) > 0 && !hasAnySeoScope(claims, "seo.read", "seo.push", "seo.admin") {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "seo.read scope required"})
+			return nil, 0, false
+		}
+		if claims.TokenType == "app" && len(claims.Scopes) == 0 {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "seo.read scope required"})
+			return nil, 0, false
+		}
+		tid, tok := resolveTenantID(c, claims)
+		return claims, tid, tok
+	}
+	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
+		if !hasCallerOnlyScope(claims, "seo.read", "seo.push", "seo.admin") {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller seo.read scope required"})
+			return nil, 0, false
+		}
+	}
+	if claims.Role != "admin" && claims.Role != "operator" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin or operator role required"})
+		return nil, 0, false
 	}
 	tid, ok := resolveTenantID(c, claims)
 	if !ok {
@@ -339,7 +408,7 @@ func requireSeoPush(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnySeoScope(claims, "seo.push", "seo.admin") {
+		if !hasCallerOnlyScope(claims, "seo.push", "seo.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller seo.push scope required"})
 			return nil, 0, false
 		}
@@ -373,7 +442,7 @@ func requireSeoAdmin(c *gin.Context) (*pfauth.Claims, int, bool) {
 		return claims, tid, tok
 	}
 	if claims.CallerSvc != "" && len(claims.CallerScopes) > 0 {
-		if !hasAnySeoScope(claims, "seo.admin") {
+		if !hasCallerOnlyScope(claims, "seo.admin") {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "caller seo.admin scope required"})
 			return nil, 0, false
 		}
@@ -462,7 +531,7 @@ func (s *server) auditAsync(c *gin.Context, claims *pfauth.Claims, tenantID int,
 // ── Probe & Site Management Handlers ─────────────────────────────────────────
 
 func (s *server) handleMe(c *gin.Context) {
-	claims, tenantID, ok := requireSeoRead(c)
+	claims, tenantID, ok := requireSeoMeAuth(c)
 	if !ok {
 		return
 	}
@@ -1097,16 +1166,22 @@ func (s *server) handlePushURLs(c *gin.Context) {
 		return
 	}
 	var in struct {
-		SiteKey    string   `json:"site_key"`
-		SiteKeyAlt string   `json:"siteKey"`
-		URL        string   `json:"url"`
-		URLs       []string `json:"urls"`
-		Action     string   `json:"action"`
-		Channels   []string `json:"channels"`
-		Async      bool     `json:"async"`
+		TenantID      *int     `json:"tenant_id"`
+		TenantIDCamel *int     `json:"tenantId"`
+		SiteKey       string   `json:"site_key"`
+		SiteKeyAlt    string   `json:"siteKey"`
+		URL           string   `json:"url"`
+		URLs          []string `json:"urls"`
+		Action        string   `json:"action"`
+		Channels      []string `json:"channels"`
+		Async         bool     `json:"async"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid URL push JSON"})
+		return
+	}
+	tenantID, ok = applyBodyTenantOverride(c, claims, tenantID, in.TenantID, in.TenantIDCamel)
+	if !ok {
 		return
 	}
 	site, ok := s.lookupTenantSite(c, tenantID, firstNonEmpty(in.SiteKey, in.SiteKeyAlt))
@@ -1154,6 +1229,10 @@ func (s *server) handleReportConversion(c *gin.Context) {
 	var in ConversionInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid conversion JSON"})
+		return
+	}
+	tenantID, ok = applyBodyTenantOverride(c, claims, tenantID, in.TenantID, in.TenantIDCamel)
+	if !ok {
 		return
 	}
 	site, ok := s.lookupTenantSite(c, tenantID, in.ResolvedSiteKey())
@@ -1329,10 +1408,11 @@ func (s *server) handleRetryDelivery(c *gin.Context) {
 // ── Inertia Vue 3 + pf-ui Embedded Admin Console ─────────────────────────────
 
 func (s *server) handleConsole(c *gin.Context) {
-	_, tenantID, ok := requireSeoRead(c)
+	claims, tenantID, ok := requireSeoMeAuth(c)
 	if !ok {
 		return
 	}
+	canRead := claims.TokenType == "service" || claims.TokenType == "app" || claims.Role == "admin" || claims.Role == "operator"
 
 	s.inertia.Render(c, "Console/Index", pfinertia.Props{
 		"capabilities": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
@@ -1344,9 +1424,15 @@ func (s *server) handleConsole(c *gin.Context) {
 			}, nil
 		}),
 		"sites": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+			if !canRead {
+				return []siteStatsView{}, nil
+			}
 			return s.loadSiteStatsViews(ctx.Request.Context(), tenantID)
 		}),
 		"deliveries": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+			if !canRead {
+				return []SeoDelivery{}, nil
+			}
 			pg, err := s.queryTenantDeliveries(ctx.Request.Context(), tenantID, "", "", "", "", 1, 80)
 			if err != nil {
 				return nil, err
@@ -1354,6 +1440,9 @@ func (s *server) handleConsole(c *gin.Context) {
 			return pg.Data, nil
 		}),
 		"sessions": pfinertia.LazyOnVisit(func(ctx *gin.Context) (any, error) {
+			if !canRead {
+				return []SessionSummary{}, nil
+			}
 			return s.loadRecentSessions(ctx.Request.Context(), tenantID, "", "", "", 50)
 		}),
 	})
