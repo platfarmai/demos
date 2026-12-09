@@ -318,6 +318,9 @@ func (s *server) ingestMessage(
 	var fwdLogs []RelayForwardLog
 	if !in.SkipForward && direction == DirectionInbound {
 		fwdLogs = s.forwardMessage(tctx, ch, conv, msg, "message.inbound")
+		if ch.Kind == KindLiveChat || ch.Kind == KindSandbox {
+			go s.bridgeInboundToFeishu(ch.TenantID, ch, conv, msg)
+		}
 	}
 
 	return msg, false, fwdLogs, nil
@@ -994,6 +997,8 @@ func (s *server) sendOutboundMessage(
 
 	if ch.Kind != KindLiveChat && ch.Kind != KindSandbox {
 		s.publishRealtimeMessage(tctx, ch, conv, msg, "message.outbound")
+	} else if strFromMap(in.Media, "source") != "feishu" {
+		go s.mirrorOutboundToFeishu(ch.TenantID, conv, senderName, in.Text)
 	}
 
 	return msg, dispatchMeta, dispatchErr

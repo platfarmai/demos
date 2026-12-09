@@ -402,6 +402,116 @@ function formatTime(v) {
     return String(v);
   }
 }
+
+// ── Feishu Thread Bidirectional Bridge ──────────────────────────────
+const feishuStatus = ref(null);
+const feishuChats = ref([]);
+const feishuLoading = ref(false);
+const feishuForm = reactive({
+  enabled: true,
+  appId: "",
+  appSecret: "",
+  chatId: "",
+  verificationToken: "",
+  encryptKey: "",
+  deskUrl: "",
+});
+
+async function loadFeishuStatus() {
+  feishuLoading.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await fetch("/api/relay/feishu/status", { credentials: "same-origin" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    feishuStatus.value = data;
+    feishuForm.enabled = Boolean(data.enabled);
+    feishuForm.appId = data.appId || "";
+    feishuForm.appSecret = "";
+    feishuForm.chatId = data.chatId || "";
+    feishuForm.verificationToken = "";
+    feishuForm.encryptKey = "";
+    feishuForm.deskUrl = data.deskUrl || "";
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    feishuLoading.value = false;
+  }
+}
+
+async function fetchFeishuChats() {
+  feishuLoading.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await fetch("/api/relay/feishu/chats", { credentials: "same-origin" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    feishuChats.value = data.items || [];
+    if (!feishuChats.value.length) {
+      flashOk("已连接飞书，但机器人尚未被拉入任何群聊，请先在飞书群中添加「客服中台」机器人后再拉取");
+    } else {
+      flashOk(`已拉取到 ${feishuChats.value.length} 个机器人所在飞书群聊`);
+    }
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    feishuLoading.value = false;
+  }
+}
+
+async function saveFeishuConfig() {
+  busy.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await fetch("/api/relay/feishu/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({
+        enabled: Boolean(feishuForm.enabled),
+        appId: feishuForm.appId.trim(),
+        appSecret: feishuForm.appSecret.trim(),
+        chatId: feishuForm.chatId.trim(),
+        verificationToken: feishuForm.verificationToken.trim(),
+        encryptKey: feishuForm.encryptKey.trim(),
+        deskUrl: feishuForm.deskUrl.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    flashOk("飞书桥接配置已加密保存至 svc-config 并立即生效");
+    await loadFeishuStatus();
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function sendFeishuTestCard() {
+  busy.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await fetch("/api/relay/feishu/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ chatId: feishuForm.chatId.trim() }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    flashOk(`测试卡片已发送至飞书群！（message_id: ${data.messageId || "ok"}）`);
+  } catch (e) {
+    errorMsg.value = e.message || String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+function openFeishuTab() {
+  tab.value = "feishu";
+  if (!feishuStatus.value) loadFeishuStatus();
+}
 </script>
 
 <template>
@@ -470,6 +580,9 @@ function formatTime(v) {
         </button>
         <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'rules' }" @click="tab = 'rules'">
           3. 转发规则与投递日志 ({{ rules.length }})
+        </button>
+        <button type="button" class="pf-tab" :class="{ 'is-active': tab === 'feishu' }" @click="openFeishuTab">
+          4. 飞书群话题双向桥接
         </button>
       </div>
 
@@ -828,6 +941,161 @@ function formatTime(v) {
               </tr>
             </tbody>
           </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Feishu Group Thread Bidirectional Bridge -->
+      <div v-if="tab === 'feishu'" class="flex flex-col gap-4">
+        <div class="pf-kpi-grid">
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">飞书桥接状态</div>
+            <div class="mt-1">
+              <pf-badge :tone="feishuStatus?.enabled ? 'ok' : 'default'">
+                {{ feishuStatus?.enabled ? "已开启双向桥接" : "未开启" }}
+              </pf-badge>
+            </div>
+          </div>
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">飞书机器人连通性</div>
+            <div class="mt-1 flex items-center gap-2">
+              <pf-badge :tone="feishuStatus?.tokenOk ? 'ok' : 'warn'">
+                {{ feishuStatus?.tokenOk ? `在线 · ${feishuStatus.botName || "Bot"}` : "待配置/检测" }}
+              </pf-badge>
+            </div>
+          </div>
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">绑定客服群 (chat_id)</div>
+            <div class="mt-1">
+              <span class="pf-code">{{ feishuStatus?.chatId || "尚未选择群聊" }}</span>
+            </div>
+          </div>
+          <div class="pf-kpi">
+            <div class="pf-kpi-label">密钥存储方式</div>
+            <div class="mt-1">
+              <pf-badge tone="info">svc-config AES-256-GCM</pf-badge>
+            </div>
+          </div>
+        </div>
+
+        <div class="pf-card">
+          <div class="flex items-center justify-between flex-wrap gap-2 mb-3">
+            <div>
+              <h3 class="m-0 text-[15px] font-semibold">飞书机器人与客服话题群配置</h3>
+              <p class="pf-muted text-[12px] m-0 mt-1">
+                买家发消息 → 自动向飞书群发交互卡片（后续追问自动归拢到同一 Thread 话题）；客服在飞书里回复该卡片 → 实时推回买家网页聊天框并自动打 ✅ 确认。
+              </p>
+            </div>
+            <div class="flex gap-2">
+              <pf-button size="sm" variant="default" :disabled="feishuLoading" @click="loadFeishuStatus">
+                检测机器人状态
+              </pf-button>
+              <pf-button size="sm" variant="default" :disabled="feishuLoading" @click="fetchFeishuChats">
+                一键拉取机器人所在群聊
+              </pf-button>
+            </div>
+          </div>
+
+          <form class="pf-form" @submit.prevent="saveFeishuConfig">
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div class="pf-field">
+                <label>飞书 App ID</label>
+                <input v-model="feishuForm.appId" placeholder="cli_xxxxxxxxxxxx" />
+              </div>
+              <div class="pf-field">
+                <label>
+                  飞书 App Secret
+                  <span v-if="feishuStatus?.hasSecret" class="pf-muted">（已加密托管，留空不变）</span>
+                </label>
+                <input
+                  v-model="feishuForm.appSecret"
+                  type="password"
+                  :placeholder="feishuStatus?.hasSecret ? '••••••••••••（留空保持不变）' : '输入 App Secret，将加密入 svc-config'"
+                />
+              </div>
+              <div class="pf-field">
+                <label>目标飞书客服群 ID (chat_id)</label>
+                <input v-model="feishuForm.chatId" placeholder="oc_xxxxxxxx（或点右上角一键拉取群聊）" />
+              </div>
+            </div>
+
+            <div v-if="feishuChats.length" class="pf-field">
+              <label>从机器人已加入的飞书群中快速选择</label>
+              <select v-model="feishuForm.chatId">
+                <option value="">-- 请选择目标客服群 --</option>
+                <option v-for="ch in feishuChats" :key="ch.chatId" :value="ch.chatId">
+                  {{ ch.name || "(未命名群)" }} · {{ ch.chatId }}
+                </option>
+              </select>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div class="pf-field">
+                <label>
+                  Verification Token（可选）
+                  <span v-if="feishuStatus?.hasVerificationToken" class="pf-muted">（已设置）</span>
+                </label>
+                <input
+                  v-model="feishuForm.verificationToken"
+                  type="password"
+                  :placeholder="feishuStatus?.hasVerificationToken ? '••••••••（留空不变）' : '飞书事件订阅页的 Verification Token'"
+                />
+              </div>
+              <div class="pf-field">
+                <label>
+                  Encrypt Key（可选，开启消息加密时填写）
+                  <span v-if="feishuStatus?.hasEncryptKey" class="pf-muted">（已设置）</span>
+                </label>
+                <input
+                  v-model="feishuForm.encryptKey"
+                  type="password"
+                  :placeholder="feishuStatus?.hasEncryptKey ? '••••••••（留空不变）' : '留空表示明文事件'"
+                />
+              </div>
+              <div class="pf-field">
+                <label>工单台跳转地址（卡片按钮直达）</label>
+                <input v-model="feishuForm.deskUrl" placeholder="https://sites.mmom.com/api/desk/console/" />
+              </div>
+            </div>
+
+            <div class="pf-toolbar mt-2">
+              <label class="inline-flex items-center gap-2 text-[13px] cursor-pointer mr-3">
+                <input v-model="feishuForm.enabled" type="checkbox" />
+                <span>启用飞书群话题双向桥接</span>
+              </label>
+              <pf-button type="submit" variant="primary" size="sm" :disabled="busy">保存飞书配置</pf-button>
+              <pf-button type="button" variant="default" size="sm" :disabled="busy || !feishuForm.chatId" @click="sendFeishuTestCard">
+                发送测试卡片到飞书群
+              </pf-button>
+            </div>
+          </form>
+        </div>
+
+        <div class="pf-card flex flex-col gap-3">
+          <h3 class="m-0 text-[15px] font-semibold">飞书开放平台回调地址配置（一键复制）</h3>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">1. 事件订阅请求地址（订阅 im.message.receive_v1）</div>
+              <div class="flex items-center justify-between gap-2 mt-1">
+                <code class="pf-code truncate">{{ feishuStatus?.eventWebhookUrl || "https://sites.mmom.com/api/relay/public/feishu/events" }}</code>
+                <pf-button
+                  size="sm"
+                  variant="default"
+                  @click="copyText(feishuStatus?.eventWebhookUrl || 'https://sites.mmom.com/api/relay/public/feishu/events', '事件回调地址')"
+                >复制</pf-button>
+              </div>
+            </div>
+            <div class="pf-kpi">
+              <div class="pf-kpi-label">2. 卡片交互回调地址（认领 / 标记已解决按钮）</div>
+              <div class="flex items-center justify-between gap-2 mt-1">
+                <code class="pf-code truncate">{{ feishuStatus?.cardWebhookUrl || "https://sites.mmom.com/api/relay/public/feishu/card" }}</code>
+                <pf-button
+                  size="sm"
+                  variant="default"
+                  @click="copyText(feishuStatus?.cardWebhookUrl || 'https://sites.mmom.com/api/relay/public/feishu/card', '卡片回调地址')"
+                >复制</pf-button>
+              </div>
+            </div>
           </div>
         </div>
       </div>

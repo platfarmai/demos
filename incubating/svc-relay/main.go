@@ -51,6 +51,7 @@ type server struct {
 	forwardLogs   *pform.TenantRepo[RelayForwardLog]
 	pfc           *pfclient.Client
 	cfg           *configResolver
+	feishu        *feishuBridge
 	httpClient    *http.Client
 	inertia       *pfinertia.Engine
 }
@@ -139,6 +140,7 @@ func newServer(db *gorm.DB, pfc *pfclient.Client) *server {
 		forwardLogs:   pform.NewTenantRepo[RelayForwardLog](db),
 		pfc:           pfc,
 		cfg:           newConfigResolver(pfc),
+		feishu:        newFeishuBridge(),
 		httpClient:    pfnet.NewSafeExternalClient(12 * time.Second),
 		inertia:       inertia,
 	}
@@ -170,7 +172,15 @@ func (s *server) router() *gin.Engine {
 		pub.POST("/livechat/session", s.handlePublicLiveChatSession)
 		pub.GET("/livechat/messages", s.handlePublicLiveChatGetMessages)
 		pub.POST("/livechat/messages", s.handlePublicLiveChatPostMessage)
+		pub.POST("/feishu/events", s.handlePublicFeishuEvents)
+		pub.POST("/feishu/card", s.handlePublicFeishuCard)
 	}
+
+	// Feishu Thread Bridge Admin APIs
+	r.GET(mount+"/feishu/status", s.handleFeishuStatus)
+	r.GET(mount+"/feishu/chats", s.handleFeishuListChats)
+	r.POST(mount+"/feishu/config", s.handleFeishuSaveConfig)
+	r.POST(mount+"/feishu/test", s.handleFeishuTestCard)
 
 	// Connector & Inbound Ingestion
 	r.POST(mount+"/internal/connector-event", s.handleConnectorEvent)
