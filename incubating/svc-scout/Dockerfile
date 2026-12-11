@@ -22,7 +22,17 @@ RUN if [ "$CN_MIRROR" = "1" ]; then export GOPROXY="https://goproxy.cn,https://p
 
 # Stage 3: 自包含 OCI 插件镜像
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates wget
+ARG CN_MIRROR=1
+# CN_MIRROR=1: try domestic mirrors in order, then the default CDN.
+RUN set -e; \
+    MIRRORS="dl-cdn.alpinelinux.org"; \
+    if [ "$CN_MIRROR" = "1" ]; then MIRRORS="mirrors.aliyun.com mirrors.ustc.edu.cn mirrors.tuna.tsinghua.edu.cn dl-cdn.alpinelinux.org"; fi; \
+    cp /etc/apk/repositories /tmp/repositories.orig; \
+    for m in $MIRRORS; do \
+      sed "s/dl-cdn.alpinelinux.org/$m/g" /tmp/repositories.orig > /etc/apk/repositories; \
+      if apk add --no-cache ca-certificates wget; then exit 0; fi; \
+    done; \
+    echo "all apk mirrors failed" >&2; exit 1
 COPY --from=build /out/server /server
 COPY --from=build /out/contract-test /contract-test
 COPY plugin.yaml /.platfarm/plugin.yaml

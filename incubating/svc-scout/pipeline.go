@@ -22,18 +22,23 @@ import (
 
 // SourceRunResult summarizes an incremental execution of a ScoutSource pipeline.
 type SourceRunResult struct {
-	SourceID        int64       `json:"sourceId"`
-	SourceName      string      `json:"sourceName"`
-	Kind            string      `json:"kind"`
-	Status          string      `json:"status"`
-	NotModified     bool        `json:"notModified"`
-	DiscoveredCount int         `json:"discoveredCount"`
-	NewItems        int         `json:"newItems"`
-	SkippedExisting int         `json:"skippedExisting"`
-	RagSyncedCount  int         `json:"ragSyncedCount"`
-	ArchivedImages  int         `json:"archivedImages"`
-	Items           []ScoutItem `json:"items,omitempty"`
-	Error           string      `json:"error,omitempty"`
+	SourceID        int64  `json:"sourceId"`
+	SourceName      string `json:"sourceName"`
+	Kind            string `json:"kind"`
+	Status          string `json:"status"`
+	NotModified     bool   `json:"notModified"`
+	DiscoveredCount int    `json:"discoveredCount"`
+	NewItems        int    `json:"newItems"`
+	SkippedExisting int    `json:"skippedExisting"`
+	// SkippedDuplicates counts items skipped because another item of the same tenant already has the
+	// same non-empty content hash (cross-source dedupe, v0.2.0).
+	SkippedDuplicates int `json:"skippedDuplicates"`
+	// ItemEventsPublished counts `scout.item.created` realtime pushes attempted (capped per run).
+	ItemEventsPublished int         `json:"itemEventsPublished"`
+	RagSyncedCount      int         `json:"ragSyncedCount"`
+	ArchivedImages      int         `json:"archivedImages"`
+	Items               []ScoutItem `json:"items,omitempty"`
+	Error               string      `json:"error,omitempty"`
 }
 
 // RunSource executes an incremental RSS/Atom/JSONFeed, Sitemap, or Octoparse list_detail pipeline.
@@ -113,6 +118,8 @@ func (e *ScoutEngine) RunSource(oboCtx, tctx context.Context, src *ScoutSource) 
 		src.LastStatus = res.Status
 		src.LastError = res.Error
 		src.LastRunAt = &now
+		// Items persisted before the failure are real: still announce them (best-effort).
+		res.ItemEventsPublished = e.publishItemEvents(oboCtx, src, res.Items)
 		return res, runErr
 	}
 
@@ -125,6 +132,8 @@ func (e *ScoutEngine) RunSource(oboCtx, tctx context.Context, src *ScoutSource) 
 	src.LastModified = newLastMod
 	src.LastRunAt = &now
 
+	res.ItemEventsPublished = e.publishItemEvents(oboCtx, src, res.Items)
+
 	if e.pfc != nil {
 		rtCtx, rtCancel := context.WithTimeout(oboCtx, 3*time.Second)
 		_ = e.pfc.RealtimePush(rtCtx, pfclient.RealtimePushRequest{
@@ -132,16 +141,17 @@ func (e *ScoutEngine) RunSource(oboCtx, tctx context.Context, src *ScoutSource) 
 			Topic:    "scout",
 			Event:    "scout.run.completed",
 			Data: map[string]any{
-				"sourceId":        src.ID,
-				"sourceName":      src.Name,
-				"kind":            src.Kind,
-				"status":          res.Status,
-				"notModified":     res.NotModified,
-				"discoveredCount": res.DiscoveredCount,
-				"newItems":        res.NewItems,
-				"skippedExisting": res.SkippedExisting,
-				"ragSyncedCount":  res.RagSyncedCount,
-				"archivedImages":  res.ArchivedImages,
+				"sourceId":          src.ID,
+				"sourceName":        src.Name,
+				"kind":              src.Kind,
+				"status":            res.Status,
+				"notModified":       res.NotModified,
+				"discoveredCount":   res.DiscoveredCount,
+				"newItems":          res.NewItems,
+				"skippedExisting":   res.SkippedExisting,
+				"skippedDuplicates": res.SkippedDuplicates,
+				"ragSyncedCount":    res.RagSyncedCount,
+				"archivedImages":    res.ArchivedImages,
 			},
 		})
 		rtCancel()
@@ -265,12 +275,12 @@ func (e *ScoutEngine) runRSSPipeline(
 			}
 		}
 
-		item, inserted, pErr := e.persistAndSinkItem(oboCtx, tctx, itemRepo, src, doc)
+		item, outcome, pErr := e.persistItem(oboCtx, tctx, itemRepo, src, doc)
 		if pErr != nil {
 			return raw.ETag, raw.LastModified, pErr
 		}
-		if !inserted {
-			res.SkippedExisting++
+		if outcome != persistInserted {
+			res.countSkip(outcome)
 			continue
 		}
 		res.NewItems++
@@ -828,12 +838,12 @@ func (e *ScoutEngine) fetchDetailBatch(
 			continue
 		}
 
-		item, inserted, pErr := e.persistAndSinkItem(oboCtx, tctx, itemRepo, src, doc)
+		item, outcome, pErr := e.persistItem(oboCtx, tctx, itemRepo, src, doc)
 		if pErr != nil {
 			return pErr
 		}
-		if !inserted {
-			res.SkippedExisting++
+		if outcome != persistInserted {
+			res.countSkip(outcome)
 			continue
 		}
 		res.NewItems++
@@ -856,23 +866,71 @@ func itemExists(tctx context.Context, itemRepo *pform.TenantRepo[ScoutItem], can
 	return err == nil && existing != nil && existing.ID > 0
 }
 
+// persistOutcome describes why persistItem did or did not insert a new item.
+type persistOutcome int
+
+const (
+	persistSkippedURL     persistOutcome = iota // canonical URL already ingested (or empty)
+	persistSkippedContent                       // same non-empty content hash already ingested (cross-source dedupe)
+	persistInserted
+)
+
+func (res *SourceRunResult) countSkip(outcome persistOutcome) {
+	if outcome == persistSkippedContent {
+		res.SkippedDuplicates++
+		return
+	}
+	res.SkippedExisting++
+}
+
+// itemContentHash is the dedupe fingerprint stored in content_hash. It hashes the final item title and
+// Clean Markdown (same formula as ExtractReadable). Empty bodies keep the extractor hash but never dedupe.
+func itemContentHash(title string, doc *ReadableDocument) (hash string, dedupable bool) {
+	if strings.TrimSpace(doc.Markdown) == "" {
+		return doc.ContentHash, false
+	}
+	return hashContent(title + "\n" + doc.Markdown), true
+}
+
+// persistAndSinkItem is the v0.1 compatible wrapper: inserted == false for any skip reason.
 func (e *ScoutEngine) persistAndSinkItem(
 	oboCtx, tctx context.Context,
 	itemRepo *pform.TenantRepo[ScoutItem],
 	src *ScoutSource,
 	doc *ReadableDocument,
 ) (*ScoutItem, bool, error) {
+	item, outcome, err := e.persistItem(oboCtx, tctx, itemRepo, src, doc)
+	if err != nil || outcome != persistInserted {
+		return nil, false, err
+	}
+	return item, true, nil
+}
+
+// persistItem dedupes (canonical URL, then tenant-wide content hash), stores keyword matches and lang,
+// inserts the item and runs ecosystem sinks. On skip it returns the already existing item when known.
+func (e *ScoutEngine) persistItem(
+	oboCtx, tctx context.Context,
+	itemRepo *pform.TenantRepo[ScoutItem],
+	src *ScoutSource,
+	doc *ReadableDocument,
+) (*ScoutItem, persistOutcome, error) {
 	canonURL := canonicalizeURLString(doc.CanonicalURL)
 	if canonURL == "" {
-		return nil, false, nil
+		return nil, persistSkippedURL, nil
 	}
-	if itemExists(tctx, itemRepo, canonURL) {
-		return nil, false, nil
+	if existing, err := itemRepo.FirstWhere(tctx, "canonical_url = ?", canonURL); err == nil && existing != nil && existing.ID > 0 {
+		return existing, persistSkippedURL, nil
 	}
 
 	title := strings.TrimSpace(doc.Title)
 	if title == "" {
 		title = canonURL
+	}
+	contentHash, dedupable := itemContentHash(title, doc)
+	if dedupable && contentHash != "" {
+		if existing, err := itemRepo.FirstWhere(tctx, "content_hash = ?", contentHash); err == nil && existing != nil && existing.ID > 0 {
+			return existing, persistSkippedContent, nil
+		}
 	}
 	extractedBytes, _ := json.Marshal(nonNilMap(doc.Extracted))
 	imagesBytes, _ := json.Marshal(nonNilStrings(doc.Images))
@@ -881,37 +939,49 @@ func (e *ScoutEngine) persistAndSinkItem(
 	var sourceName string
 	var ragCollectionID int64
 	var archiveImages bool
+	var keywords, tags []string
+	var lang string
 	if src != nil {
+		tags = src.Tags
 		sourceID = src.ID
 		sourceName = src.Name
 		ragCollectionID = src.RagCollectionID
 		archiveImages = src.ArchiveImages
+		keywords = src.Keywords
+		lang = src.Lang
 	}
+	if lang == "" {
+		lang = detectLang(title + "\n" + doc.Markdown)
+	}
+	matched := matchKeywords(keywords, title, doc.Markdown)
 
 	item := &ScoutItem{
-		TenantID:      0, // Stamped from tctx by TenantRepo.Create
-		SourceID:      sourceID,
-		SourceName:    sourceName,
-		CanonicalURL:  canonURL,
-		Title:         title,
-		Author:        doc.Author,
-		Summary:       doc.Summary,
-		Markdown:      doc.Markdown,
-		ExtractedJSON: string(extractedBytes),
-		ImagesJSON:    string(imagesBytes),
-		ContentHash:   doc.ContentHash,
-		RagSynced:     false,
-		PublishedAt:   doc.PublishedAt,
-		CreatedAt:     time.Now().UTC(),
+		TenantID:            0, // Stamped from tctx by TenantRepo.Create
+		SourceID:            sourceID,
+		SourceName:          sourceName,
+		CanonicalURL:        canonURL,
+		Title:               title,
+		Author:              doc.Author,
+		Summary:             doc.Summary,
+		Markdown:            doc.Markdown,
+		ExtractedJSON:       string(extractedBytes),
+		ImagesJSON:          string(imagesBytes),
+		ContentHash:         contentHash,
+		RagSynced:           false,
+		PublishedAt:         doc.PublishedAt,
+		CreatedAt:           time.Now().UTC(),
+		Lang:                lang,
+		MatchedKeywordsJSON: encodeStringList(matched),
 	}
 
 	if err := itemRepo.Create(tctx, item); err != nil {
 		// Unique constraint race guard across replicas
 		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "duplicate") {
-			return nil, false, nil
+			return nil, persistSkippedURL, nil
 		}
-		return nil, false, err
+		return nil, persistSkippedURL, err
 	}
+	item.Tags = nonNilStrings(tags)
 	hydrateItem(item)
 
 	// Ecosystem Sink 1: Auto-ingest Clean Markdown into svc-rag Collection (optional sibling, 3s short timeout)
@@ -951,7 +1021,7 @@ func (e *ScoutEngine) persistAndSinkItem(
 		ioCancel()
 	}
 
-	return item, true, nil
+	return item, persistInserted, nil
 }
 
 func deriveImageFilename(rawImgURL string, itemID int64) string {

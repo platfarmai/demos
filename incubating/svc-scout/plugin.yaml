@@ -4,9 +4,10 @@
 #   2. 双层抓取与高纯度提纯：L1 极速条件 HTTP (ETag/Last-Modified 304) + L2 可选 SCOUT_BROWSER_URL 动态渲染与合法接口数据包捕获，自动输出 Clean Markdown 与八爪鱼式声明式字段抽取；
 #   3. 三模式采集流水线：RSS 2.0 / Atom 1.0 / JSON Feed、Sitemap 增量巡检、列表→详情 (list_detail) 自动去重入库；
 #   4. 生态闭环联动：一键自动同步 svc-rag 混合检索知识库、svc-io 远程图片归档、svc-realtime 实时状态推送与 svc-audit 合规审计。
+#   5. v0.2.0：sinceId 增量游标、源标签/语言/关键词命中、跨源内容哈希去重、scout.item.created 逐条事件、内置多副本安全调度器与写操作 RBAC。
 manifest: v1
 id: svc-scout
-version: 0.1.1
+version: 0.2.0
 lang: go
 trust: first-party
 
@@ -36,7 +37,7 @@ limits:
 
 roles:
   vocabulary:
-    - { name: admin, desc: 管理资讯采集源、八爪鱼式抽取流水线与配额策略 }
+    - { name: admin, desc: 管理资讯采集源、八爪鱼式抽取流水线与配额策略（v0.2.0 起写操作需平台 admin 角色或服务 token） }
   bootstrap: platform-admin=admin
 
 exposes:
@@ -63,7 +64,7 @@ mcp_tools:
         captureApiPattern: { type: string }
         saveItem: { type: boolean }
   - name: scout.list_items
-    desc: 检索当前租户已采集去重的行业资讯与站点情报列表
+    desc: 检索当前租户已采集去重的行业资讯与站点情报列表（支持 sinceId 增量游标、tag 标签与 matched=1 关键词命中过滤）
     route: GET /api/scout/items
     scope: scout.read
     input_schema:
@@ -72,7 +73,10 @@ mcp_tools:
         sourceId: { type: integer }
         q: { type: string }
         page: { type: integer }
-        perPage: { type: integer }
+        perPage: { type: integer, maximum: 100 }
+        sinceId: { type: integer, minimum: 0, description: "增量游标：返回 id > sinceId 的条目（id 升序），响应含 nextSinceId" }
+        tag: { type: string, description: "仅返回来源带有该标签的条目（大小写不敏感）" }
+        matched: { type: integer, enum: [0, 1], description: "1 = 仅返回命中来源关键词的条目" }
   - name: scout.run_source
     desc: 立即触发指定资讯订阅源（RSS/Sitemap/列表→详情规则）增量巡检
     route: POST /api/scout/sources/run
@@ -96,6 +100,11 @@ runtime:
     - SCOUT_DATABASE_URL
     - DATABASE_URL
     - SCOUT_BROWSER_URL
+    - SCOUT_SCHEDULER
+    - SCOUT_SCHEDULER_TICK_SECONDS
+    - SCOUT_MIN_HOST_INTERVAL_MS
+    # 仅限测试：默认关闭（未设置 = 0），开启后允许抓取回环/私网地址，生产环境切勿开启
+    - SCOUT_ALLOW_PRIVATE_FETCH
     - GATEWAY_URL
     - PF_CLIENT_ID
     - PF_CLIENT_SECRET
